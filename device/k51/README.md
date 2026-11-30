@@ -16,6 +16,16 @@ results; the [Quickshell compatibility patch](userspace-patches/README.md)
 records the detached-process fix. These results do not establish persistent
 boot, calling, networking or integration with the full Arch service stack.
 
+The development runtime now also boots from a verified 2 GiB read-only ext4
+image inside the common userdata extent, with a RAM OverlayFS write layer.
+A bounded graphical session from that storage-backed runtime passed, including
+systemd and real D-Bus services; the owner confirmed the home screen and app
+drawer worked. No runtime upload was needed after boot. Initial startup failed
+because the overlay upper directory made the root mode 0700; correcting its
+mode to 0755 in RAM resolved the D-Bus permission failure. The corresponding
+boot-time fix is built but not yet flashed. Automatic GUI startup, persistent
+writable state and daily-use phone services remain pending.
+
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`
 in Android. The goal is native Omamobile; the initial ARMv7 diagnostic
