@@ -38,14 +38,13 @@ ApplicationWindow {
         anchors.fill: parent; anchors.margins: 20
         spacing: 18
         SettingsButton {
-            visible: backend.page !== "root" || backend.searching
             Layout.preferredHeight: 52
             leftPadding: 0; rightPadding: 12; topPadding: 0; bottomPadding: 0
             onClicked: window.goBack()
             contentItem: Row {
                 spacing: 4
                 SettingsLabel { text: "‹"; font.pixelSize: SettingsStyle.fontPx(30); color: backend.foreground }
-                SettingsLabel { text: qsTr("Back"); font.pixelSize: SettingsStyle.fontPx(17); color: backend.foreground; anchors.verticalCenter: parent.verticalCenter }
+                SettingsLabel { text: backend.page === "root" && !backend.searching ? qsTr("Home") : qsTr("Back"); font.pixelSize: SettingsStyle.fontPx(17); color: backend.foreground; anchors.verticalCenter: parent.verticalCenter }
             }
             background: Rectangle { color: parent.down ? SettingsStyle.fill("normal") : "transparent"; radius: Math.min(backend.radius, width / 2, height / 2) }
         }
