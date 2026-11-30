@@ -1,0 +1,4 @@
+# Unified-diff context has a required leading space before source indentation.
+# Removed vendor lines may contain whitespace defects the patch is fixing.
+# Validate added kernel code with checkpatch rather than as plain patch text.
+*.patch whitespace=-blank-at-eol,-space-before-tab

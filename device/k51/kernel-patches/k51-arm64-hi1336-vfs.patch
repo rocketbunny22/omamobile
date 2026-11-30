@@ -1,0 +1,62 @@
+diff --git i/drivers/misc/mediatek/imgsensor/src/mt6765/camera_project/muse6762_dh30x_r/imgsensor/hi1336_mipi_raw/hi1336_mipi_Sensor_pdafotp.c w/drivers/misc/mediatek/imgsensor/src/mt6765/camera_project/muse6762_dh30x_r/imgsensor/hi1336_mipi_raw/hi1336_mipi_Sensor_pdafotp.c
+index 9395b6ecf..1563d7a15 100644
+--- i/drivers/misc/mediatek/imgsensor/src/mt6765/camera_project/muse6762_dh30x_r/imgsensor/hi1336_mipi_raw/hi1336_mipi_Sensor_pdafotp.c
++++ w/drivers/misc/mediatek/imgsensor/src/mt6765/camera_project/muse6762_dh30x_r/imgsensor/hi1336_mipi_raw/hi1336_mipi_Sensor_pdafotp.c
+@@ -10,7 +10,6 @@
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+-#include <linux/syscalls.h>
+ #include <linux/fcntl.h>
+ #include <linux/types.h>
+ 
+@@ -55,33 +54,25 @@ BYTE eeprom_data[DATA_SIZE]= {0};
+ 
+ bool getPDAFCalDataFromFile(void)
+ {
+-   bool Flag = false;
+-   int fd;
+-   mm_segment_t old_fs = get_fs();
+-   set_fs(KERNEL_DS);
++	struct file *file;
++	loff_t pos = 0;
++	ssize_t count;
+ 
+-   //fd = sys_open("/data/pdaf.txt", O_RDONLY, 777);
+-   fd = sys_open("/sdcard/DCIM/pdaf.txt", O_RDONLY, 777);
++	file = filp_open("/sdcard/DCIM/pdaf.txt", O_RDONLY, 0);
++	if (IS_ERR(file)) {
++		LOG_INF("KYM PDAF FILE OPEN FAIL: %ld\n", PTR_ERR(file));
++		return false;
++	}
+ 
+-   if( fd < 0 )   
+-   {
+-     LOG_INF("KYM PDAF FILE READ FAIL\n");
+-     goto RESULT;
+-   }
+-   else
+-   {
+-//	 if( sys_read(fd, (char *)&hi1336_eeprom_data[0], 1372) )
+- 	if( sys_read(fd, (char *)&hi1336_eeprom_data[0], 1404) )
+-     {
+-       LOG_INF("KYM PDAF FILE READ PASS\n");
+-       Flag = true;
+-     }
+-   }
++	count = kernel_read(file, hi1336_eeprom_data, 1404, &pos);
++	filp_close(file, NULL);
++	if (count != 1404) {
++		LOG_INF("KYM PDAF FILE READ FAIL: %zd\n", count);
++		return false;
++	}
+ 
+-RESULT:
+-    sys_close(fd);
+-    set_fs(old_fs);
+-    return Flag;
++	LOG_INF("KYM PDAF FILE READ PASS\n");
++	return true;
+ }
+ 
+ bool read_hi1336_eeprom( kal_uint16 addr, BYTE* data, kal_uint32 size)

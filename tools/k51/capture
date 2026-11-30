@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Collect allowlisted LG K51 facts without changing the phone.
+
+Usage: tools/k51/capture --adb /path/to/adb --out /private/NEW-directory
+                         [--serial USB_SERIAL] [--root]
+
+The destination must not exist and must be outside this checkout. Files are
+private (0600); the directory is 0700. No complete getprop, kernel command line,
+serial, input uniq, block contents, or firmware is collected. --root adds only
+/proc/config.gz through su only if the normal read fails; Magisk may ask the
+owner to grant access. A normal config read is always attempted. This tool
+never reboots, pushes files, mounts filesystems, or writes phone settings.
+
+Exit 0: all requested queries succeeded. Exit 1: refused or incomplete; inspect
+report.json when an output directory was created. A capture is evidence only,
+not an assertion that the phone can boot an Omamobile image.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import zlib
+
+
+CHECKOUT = Path(__file__).resolve().parents[2]
+IDENTITY = {
+    # LM-K500 is the live property on the owner's Metro K500MM20f handset;
+    # LM-K500MM is the variant recorded in its existing kernel preflight.
+    "ro.product.model": {"LM-K500", "LM-K500MM"},
+    "ro.product.device": {"mdh30xlm"},
+    "ro.hardware": {"mdh30xlm"},
+    "ro.board.platform": {"mt6762", "mt6765"},
+}
+PROPERTIES = (
+    "ro.product.board", "ro.product.cpu.abi", "ro.product.cpu.abilist",
+    "ro.product.cpu.abilist32", "ro.product.cpu.abilist64",
+    "ro.build.version.release", "ro.build.version.sdk",
+    "ro.boot.slot_suffix", "ro.boot.slot", "ro.boot.verifiedbootstate",
+    "ro.boot.flash.locked", "ro.boot.vbmeta.device_state", "ro.boot.avb_version",
+)
+
+# These are fixed scripts, never combined with device values or CLI text. The
+# script operands are metadata paths only; no /dev/block device is ever opened.
+BLOCKS = r'''status=0
+count=0
+for directory in /sys/class/block/*; do
+    [ -d "$directory" ] || continue
+    count=$((count + 1))
+    printf '[%s]\n' "${directory##*/}"
+    while IFS= read -r line; do
+        case "$line" in
+            MAJOR=*|MINOR=*|DEVNAME=*|DEVTYPE=*|PARTN=*|PARTNAME=*) printf '%s\n' "$line" ;;
+        esac
+    done < "$directory/uevent" || status=1
+    for field in size ro; do
+        printf '%s=' "$field"
+        cat "$directory/$field" || status=1
+    done
+done
+[ "$count" -gt 0 ] || { printf 'Block metadata unavailable: no accessible entries\n' >&2; status=1; }
+exit "$status"
+'''
+INPUTS = r'''status=0
+count=0
+for directory in /sys/class/input/input*; do
+    [ -d "$directory" ] || continue
+    count=$((count + 1))
+    printf '[%s]\n' "${directory##*/}"
+    printf 'name='
+    cat "$directory/name" || status=1
+    for field in capabilities/ev capabilities/key capabilities/abs capabilities/rel capabilities/sw; do
+        printf '%s=' "$field"
+        if [ -r "$directory/$field" ]; then
+            cat "$directory/$field" || status=1
+        else
+            printf 'unavailable\n'
+        fi
+    done
+done
+[ "$count" -gt 0 ] || { printf 'Input metadata unavailable: no accessible entries\n' >&2; status=1; }
+exit "$status"
+'''
+DISPLAY_USB = r'''status=0
+graphics=unavailable-or-not-observed
+for file in /sys/class/graphics/fb*/name; do
+    [ -r "$file" ] || continue
+    printf '%s=' "$file"
+    if cat "$file"; then graphics=readable; else status=1; fi
+done
+printf 'availability.graphics=%s\n' "$graphics"
+for class in drm udc; do
+    availability=unavailable-or-not-observed
+    for directory in /sys/class/"$class"/*; do
+        [ -e "$directory" ] || continue
+        printf '%s\n' "$directory"
+        availability=readable
+    done
+    printf 'availability.%s=%s\n' "$class" "$availability"
+done
+exit "$status"
+'''
+
+
+class CaptureError(Exception):
+    pass
+
+
+def invoke(argv):
+    """Never use a host shell; timeouts become recorded query failures."""
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
+        return result.returncode, result.stdout, result.stderr
+    except subprocess.TimeoutExpired as error:
+        return 124, error.stdout or b"", (error.stderr or b"") + b"\nquery timed out\n"
+    except OSError:
+        # Do not echo argv: its -s operand is a private device identifier.
+        return 127, b"", b"unable to execute adb\n"
+
+
+def select_device(adb, requested):
+    code, output, _ = invoke([adb, "devices", "-l"])
+    if code:
+        raise CaptureError("adb devices failed; check the ADB connection")
+    devices = []
+    for line in output.decode("utf-8", errors="replace").splitlines():
+        if not line.strip() or line.startswith("List of devices attached"):
+            continue
+        fields = line.split()
+        if len(fields) < 2:
+            raise CaptureError("unrecognized adb device list")
+        devices.append((fields[0], fields[1], any(x.startswith("usb:") for x in fields[2:])))
+    if requested is None:
+        if len(devices) != 1:
+            raise CaptureError("connect exactly one authorized USB phone, or select one with --serial")
+        selected = devices[0]
+    else:
+        matches = [device for device in devices if device[0] == requested]
+        if len(matches) != 1:
+            raise CaptureError("the selected phone is not listed exactly once by adb")
+        selected = matches[0]
+    if selected[1] != "device":
+        raise CaptureError("the selected phone is not authorized and online")
+    if not selected[2]:
+        raise CaptureError("the selected phone is not a USB transport")
+    return selected[0]
+
+
+def private_write(path, data):
+    # Exclusive creation prevents replacing an existing file or following a link.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+
+
+class Capture:
+    def __init__(self, adb, serial, output):
+        self.adb = adb
+        self.serial = serial
+        self.output = output
+        self.report = {"schema": 1, "device": "LG K51 (mdh30xlm)", "complete": False,
+                       "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                       "collector_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                       "identity_verified": False, "queries": []}
+
+    def query(self, name, arguments):
+        code, stdout, stderr = invoke([self.adb, "-s", self.serial, *arguments])
+        # adb can include its -s operand in connection errors. Do not let a
+        # disconnect introduce the very identifier the queries avoid reading.
+        target = self.serial.encode()
+        stderr = stderr.replace(target, b"<USB_SERIAL>")
+        if name not in ("config", "config-root") or not stdout.startswith(b"\x1f\x8b"):
+            stdout = stdout.replace(target, b"<USB_SERIAL>")
+        filename = name + (".gz" if name in ("config", "config-root") else ".txt")
+        private_write(self.output / filename, stdout)
+        private_write(self.output / (name + ".stderr.txt"), stderr)
+        entry = {"name": name, "exit_code": code, "output": filename,
+                 "stderr": name + ".stderr.txt", "bytes": len(stdout),
+                 "sha256": hashlib.sha256(stdout).hexdigest()}
+        self.report["queries"].append(entry)
+        return code, stdout
+
+    def config_valid(self, code, data):
+        if code:
+            return False
+        try:
+            decoded = gzip.decompress(data)
+            if not re.search(rb"^CONFIG_\w+=", decoded, re.MULTILINE):
+                raise ValueError("not a kernel config")
+            return True
+        except (OSError, EOFError, ValueError, zlib.error):
+            self.report["queries"][-1]["validation_error"] = "not a gzip kernel configuration"
+            return False
+
+    def validate_metadata(self, name, code, data):
+        entry = self.report["queries"][-1]
+        if code:
+            entry["availability"] = "unavailable-or-incomplete"
+            return
+        marker = b"\n__K51_CAPTURE_END__:0\n"
+        if not data.endswith(marker):
+            entry["validation_error"] = "missing successful remote completion marker"
+            return
+        lines = data[:-len(marker)].decode("utf-8", errors="replace").splitlines()
+        if name == "display-usb-metadata":
+            availability = dict(line.removeprefix("availability.").split("=", 1)
+                                for line in lines if line.startswith("availability.") and "=" in line)
+            if set(availability) != {"graphics", "drm", "udc"} or any(
+                    value not in ("readable", "unavailable-or-not-observed") for value in availability.values()):
+                entry["validation_error"] = "display/USB availability was not reported"
+            else:
+                entry["availability"] = availability
+            return
+        records = []
+        for line in lines:
+            if re.fullmatch(r"\[[^\[\]]+\]", line):
+                records.append({})
+            elif records and "=" in line:
+                key, value = line.split("=", 1)
+                records[-1][key] = value
+        required = ("MAJOR", "MINOR", "DEVNAME", "size", "ro") if name == "block-metadata" else ("name",)
+        if not records or any(not record.get(key) for record in records for key in required):
+            entry["validation_error"] = "mandatory metadata unavailable or empty"
+            entry["availability"] = "unavailable-or-incomplete"
+            return
+        if name == "block-metadata" and any(
+                not record[key].isdigit() for record in records for key in ("MAJOR", "MINOR", "size", "ro")):
+            entry["validation_error"] = "invalid block metadata"
+            return
+        entry["availability"] = "readable"
+        entry["records"] = len(records)
+
+    def run(self, root):
+        identity = {}
+        for prop, accepted in IDENTITY.items():
+            code, result = self.query(prop, ["shell", "getprop", prop])
+            value = result.decode("utf-8", errors="replace").strip()
+            identity[prop] = value
+            if code or value not in accepted:
+                self.report["identity"] = identity
+                raise CaptureError("K51 identity check failed for " + prop + "; no root query was made")
+        self.report["identity"] = identity
+        self.report["identity_verified"] = True
+        for prop in PROPERTIES:
+            self.query(prop, ["shell", "getprop", prop])
+        self.query("uname", ["shell", "uname", "-r", "-m"])
+        for name, script in (("block-metadata", BLOCKS), ("input-metadata", INPUTS),
+                             ("display-usb-metadata", DISPLAY_USB)):
+            # shell accepts one raw remote command. exec-out quoting differs:
+            # a shell-quoted sh -c operand can become a literal command name.
+            # A sentinel catches a broken invocation even if adb exits zero.
+            command = "(\n" + script + ")\nk51_status=$?\nprintf '\\n__K51_CAPTURE_END__:%s\\n' \"$k51_status\"\nexit \"$k51_status\""
+            code, stdout = self.query(name, ["shell", "-T", command])
+            self.validate_metadata(name, code, stdout)
+        code, config = self.query("config", ["exec-out", "cat", "/proc/config.gz"])
+        if not self.config_valid(code, config) and root:
+            original = self.report["queries"][-1]
+            code, config = self.query("config-root", ["exec-out", "su", "-c", "cat /proc/config.gz"])
+            if self.config_valid(code, config):
+                original["recovered_by"] = "config-root"
+        self.report["complete"] = all("recovered_by" in query or
+                                      (query["exit_code"] == 0 and "validation_error" not in query)
+                                      for query in self.report["queries"])
+        if not self.report["complete"]:
+            raise CaptureError("one or more queries failed; private report.json records each result")
+
+    def finish(self):
+        private_write(self.output / "report.json", (json.dumps(self.report, indent=2) + "\n").encode())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--adb", required=True, type=Path, help="explicit path to the adb executable")
+    parser.add_argument("--out", required=True, type=Path, help="new private directory outside this checkout")
+    parser.add_argument("--serial", help="USB target when more than one device is attached (not stored)")
+    parser.add_argument("--root", action="store_true", help="allow su fallback if the normal /proc/config.gz read fails")
+    args = parser.parse_args()
+    try:
+        output = args.out.expanduser().resolve()
+        if output == CHECKOUT or CHECKOUT in output.parents:
+            raise CaptureError("--out must be outside the repository checkout")
+        if args.out.expanduser().exists() or args.out.expanduser().is_symlink():
+            raise CaptureError("--out must be a new directory")
+        if not output.parent.is_dir():
+            raise CaptureError("the output parent directory must already exist")
+        adb = args.adb.expanduser().resolve()
+        if not adb.is_file() or not os.access(adb, os.X_OK):
+            raise CaptureError("--adb must name an executable file")
+        serial = select_device(str(adb), args.serial)
+        # Created only after target selection. Never log the USB serial or the
+        # complete device list, even in this private directory.
+        output.mkdir(mode=0o700)
+        capture = Capture(str(adb), serial, output)
+        try:
+            capture.run(args.root)
+        finally:
+            capture.finish()
+        print("K51 read-only capture complete; keep the output directory private.")
+        return 0
+    except (CaptureError, OSError) as error:
+        print("k51-capture: " + str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

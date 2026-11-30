@@ -111,3 +111,21 @@ echo "# tests/fetch-ndk"   # the pinned Android NDK's fetch, against a local arc
 tests/fetch-ndk
 echo "# tests/rootfs-first-boot"
 tests/rootfs-first-boot
+echo "# tests/k51-capture.py"
+python3 tests/k51-capture.py
+echo "# tests/k51-probe.py"
+python3 tests/k51-probe.py
+echo "# tests/k51-arm64-builder.py"
+python3 tests/k51-arm64-builder.py
+echo "# tests/k51-stock-probe.py"
+python3 tests/k51-stock-probe.py
+echo "# tests/k51-stock-plan.py"
+python3 tests/k51-stock-plan.py
+echo "# tests/k51-stock-probe-executor.py"
+python3 tests/k51-stock-probe-executor.py
+echo "# tests/k51-stock-plan-validation.py"
+python3 tests/k51-stock-plan-validation.py
+echo "# tests/k51-probe-gpt.py"
+python3 tests/k51-probe-gpt.py
+echo "# tests/k51-probe-successor.py"
+python3 tests/k51-probe-successor.py

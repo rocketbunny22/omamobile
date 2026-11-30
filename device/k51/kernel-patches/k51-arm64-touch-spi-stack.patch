@@ -1,0 +1,57 @@
+diff --git i/drivers/input/touchscreen/lge/touch_spi.c w/drivers/input/touchscreen/lge/touch_spi.c
+index 4bfdcad07..55894bd7d 100644
+--- i/drivers/input/touchscreen/lge/touch_spi.c
++++ w/drivers/input/touchscreen/lge/touch_spi.c
+@@ -16,6 +16,7 @@
+  *
+  */
+ #include <linux/platform_device.h>
++#include <linux/slab.h>
+ #include <linux/spi/spi.h>
+ 
+ /*
+@@ -69,17 +70,20 @@ int touch_spi_xfer(struct spi_device *spi, struct touch_xfer_msg *xfer)
+ {
+ 	struct touch_xfer_data_t *tx = NULL;
+ 	struct touch_xfer_data_t *rx = NULL;
+-	struct spi_transfer x[MAX_XFER_COUNT];
++	struct spi_transfer *x;
+ 	struct spi_message m;
+ 	int i = 0;
++	int ret;
+ 
+ 	if (xfer->msg_count > MAX_XFER_COUNT) {
+ 		TOUCH_E("count exceed\n");
+ 		return -ENOMEM;
+ 	}
+ 
++	x = kcalloc(MAX_XFER_COUNT, sizeof(*x), GFP_KERNEL);
++	if (!x)
++		return -ENOMEM;
+ 	spi_message_init(&m);
+-	memset(x, 0, sizeof(x));
+ 
+ 	for (i = 0; i < xfer->msg_count; i++) {
+ 		tx = &xfer->data[i].tx;
+@@ -88,7 +92,8 @@ int touch_spi_xfer(struct spi_device *spi, struct touch_xfer_msg *xfer)
+ 		if (tx->size > MAX_XFER_BUF_SIZE ||
+ 			rx->size > MAX_XFER_BUF_SIZE) {
+ 			TOUCH_E("buffer overflow\n");
+-			return -ENOMEM;
++			ret = -ENOMEM;
++			goto out;
+ 		}
+ 
+ 		if (i < (xfer->msg_count) - 1)
+@@ -109,7 +114,10 @@ int touch_spi_xfer(struct spi_device *spi, struct touch_xfer_msg *xfer)
+ 		spi_message_add_tail(&x[i], &m);
+ 	}
+ 
+-	return spi_sync(spi, &m);
++	ret = spi_sync(spi, &m);
++out:
++	kfree(x);
++	return ret;
+ }
+ 
+ static void touch_spi_release(struct device *dev)

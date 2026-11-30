@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Revalidate a pinned K51 proposal entirely offline; never authorize writes.
+
+load_plan() returns immutable image bytes and private hardware evidence for a
+separately reviewed caller. GPT approval, live identity, transport boundaries,
+journaling and recovery remain that caller's responsibility. No device tool,
+network operation, subprocess, execution flag or output writer exists here.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import sys
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+FILE_SIZES = {"boot_b.before.bin": 33554432, "boot_b.proposed.bin": 33554432,
+              "para.before.bin": 524288, "para-sector.before.bin": 512,
+              "para-sector.proposed.bin": 512}
+SOURCE_FILES = ("tools/k51/plan-stock-probe", "tools/k51/build-stock-probe",
+                "tools/k51/build-initramfs", "device/k51/initramfs/init",
+                "device/k51/initramfs/storage-guard.sh")
+
+
+class Refused(ValueError):
+    pass
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_private(path, limit, expected=None):
+    if expected is not None and (type(expected) is not str or not re.fullmatch(r"[0-9a-f]{64}", expected)):
+        raise Refused("invalid expected SHA256")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > limit:
+            raise Refused("plan files must be bounded private regular files")
+        data = stream.read(limit + 1)
+    if len(data) > limit or (expected is not None and sha(data) != expected):
+        raise Refused("plan file length or SHA256 mismatch")
+    return data
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Refused("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def identical(actual, expected, label):
+    # Canonical JSON also distinguishes booleans from integer 0/1.
+    if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise Refused(label + " differs from independently validated evidence")
+
+
+def load_plan(plan_dir, plan_sha256, *, backup_dir, backup_manifest,
+              identity_snapshot, hwparam, artifact_dir, probe_dir):
+    paths = [Path(value) for value in (plan_dir, backup_dir, backup_manifest,
+                                      identity_snapshot, hwparam, artifact_dir, probe_dir)]
+    directory, backup_dir, backup_manifest, identity_snapshot, hwparam, artifact_dir, probe_dir = paths
+    resolved = directory.resolve()
+    if directory.is_symlink() or resolved == ROOT or ROOT in resolved.parents:
+        raise Refused("plan directory must be private and outside the checkout")
+    info = directory.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+        raise Refused("plan directory must not be accessible to group or others")
+    expected_names = set(FILE_SIZES) | {"plan.json", "SHA256SUMS"}
+    if {entry.name for entry in directory.iterdir()} != expected_names:
+        raise Refused("unexpected or missing file in plan directory")
+    raw = read_private(directory / "plan.json", 1024 * 1024, plan_sha256)
+    plan = json.loads(raw, object_pairs_hook=unique)
+    if type(plan) is not dict or type(plan.get("schema")) is not int or plan["schema"] != 2:
+        raise Refused("only pinned schema-2 plans are supported")
+    sources = {name: (ROOT / name).read_bytes() for name in SOURCE_FILES}
+    source_hashes = {name: sha(data) for name, data in sources.items()}
+    identical(plan.get("source_sha256"), source_hashes, "source closure")
+    identical(plan.get("planner_sha256"), source_hashes[SOURCE_FILES[0]], "planner hash")
+    # Compile the exact reviewed bytes just hashed, from this fixed repository
+    # path. Neither a path nor executable code is selected by the input plan.
+    planner = {"__file__": str(ROOT / SOURCE_FILES[0]), "__name__": "k51_offline_plan_validator"}
+    exec(compile(sources[SOURCE_FILES[0]], str(ROOT / SOURCE_FILES[0]), "exec"), planner)
+    records = plan.get("files")
+    if type(records) is not dict or set(records) != set(FILE_SIZES):
+        raise Refused("plan file record set differs from fixed allowlist")
+    files = {}
+    for name, length in FILE_SIZES.items():
+        record = records[name]
+        if (type(record) is not dict or set(record) != {"bytes", "sha256"}
+                or type(record["bytes"]) is not int or record["bytes"] != length):
+            raise Refused("invalid plan file record or length")
+        files[name] = read_private(directory / name, length, record["sha256"])
+        if len(files[name]) != length:
+            raise Refused("truncated plan before-image or proposal")
+    checksums = read_private(directory / "SHA256SUMS", 4096).decode("ascii")
+    parsed_sums = {}
+    for line in checksums.splitlines():
+        if not re.fullmatch(r"[0-9a-f]{64}  [a-zA-Z0-9_.-]+", line):
+            raise Refused("malformed plan checksum list")
+        checksum, name = line.split("  ")
+        if name in parsed_sums:
+            raise Refused("duplicate plan checksum entry")
+        parsed_sums[name] = checksum
+    identical(parsed_sums, {**{name: sha(data) for name, data in files.items()},
+                            "plan.json": plan_sha256}, "checksum list")
+    manifest = planner["read_json"](backup_manifest, plan["backup_manifest_sha256"])
+    if manifest.get("identity_snapshot_sha256") != plan["identity_snapshot_sha256"]:
+        raise Refused("backup manifest does not bind the Android snapshot")
+    identity = planner["validate_identity"](identity_snapshot, plan["identity_snapshot_sha256"])
+    binding = planner["validate_hardware_binding"](manifest, hwparam, plan["hardware_snapshot_sha256"])
+    hardware = planner["read_json"](hwparam, plan["hardware_snapshot_sha256"])
+    before = planner["validate_backups"](backup_dir, manifest)
+    if struct.unpack_from("<7I", before["seccfg"]) != (0x4d4d4d4d, 4, 0x3c, 3, 0, 0, 0x45454545):
+        raise Refused("backup does not contain the expected unlocked V4 seccfg header")
+    sector_before, sector, control_before, control_after = planner["plan_control"](before["para"])
+    image = planner["validate_artifact"](artifact_dir, plan["artifact_manifest_sha256"],
+                                         plan["artifact_sha256"], probe_dir, before["boot_a"], identity)
+    expected_files = {"boot_b.before.bin": before["boot_b"], "boot_b.proposed.bin": image,
+                      "para.before.bin": before["para"], "para-sector.before.bin": sector_before,
+                      "para-sector.proposed.bin": sector}
+    if files != expected_files:
+        raise Refused("plan files differ from current backup or exact canonical proposal")
+    proposed_para = before["para"][:2048] + sector + before["para"][2560:]
+    expected = {
+        "schema": 2, "device": "k51", "status": "OFFLINE PROPOSAL ONLY; no device writes performed",
+        "executor_implemented": False, "planner_sha256": source_hashes[SOURCE_FILES[0]],
+        "source_sha256": source_hashes, "hardware_snapshot_sha256": plan["hardware_snapshot_sha256"],
+        "device_binding": binding, "live_hardware_identity_verified": False,
+        "backup_manifest_sha256": plan["backup_manifest_sha256"],
+        "identity_snapshot_sha256": plan["identity_snapshot_sha256"],
+        "artifact_manifest_sha256": plan["artifact_manifest_sha256"], "artifact_sha256": sha(image),
+        "files": {name: {"bytes": len(data), "sha256": sha(data)} for name, data in expected_files.items()},
+        "boot_control_before": control_before, "boot_control_proposed": control_after,
+        "suffix_preserved": True, "slot_a_successful_preserved": True,
+        "proposed_para_sha256": sha(proposed_para),
+        "paired_firmware_identical": {name: manifest["partitions"][name + "_a"]["sha256"] ==
+                                      manifest["partitions"][name + "_b"]["sha256"] for name in planner["PAIR_NAMES"]},
+        "paired_firmware_compatibility_proven": False, "vendor_one_try_fallback_verified": False,
+        "external_vbmeta_updated": False,
+        "proposed_order": [
+            {"partition": "boot_b", "partition_offset": 780140544, "offset": 0, "bytes": 33554432,
+             "before": "boot_b.before.bin", "after": "boot_b.proposed.bin",
+             "requires": "fresh whole-partition before-image match; full read-back match before activation"},
+            {"partition": "para", "partition_offset": 12582912, "offset": 2048, "bytes": 512,
+             "before": "para-sector.before.bin", "after": "para-sector.proposed.bin",
+             "requires": "boot_b verified; fresh entire para matches before-image; sector write and read-back"}],
+        "rollback": "No automatic rollback. A reviewed recovery path must freshly bind the device and validate the journal and current bytes. If activation occurred, restore and verify the original para sector before boot_b. If activation never occurred, do not rewrite para. Unknown or boot-modified state requires new evidence and a separately reviewed recovery plan. Never write slot A.",
+        "execution_gates": ["Fresh physical-device binding and unlocked/current-slot-A verification",
+                            "Fresh GPT/partition geometry and all before-image checks",
+                            "Review B firmware compatibility and unsigned boot acceptance",
+                            "Attended power/recovery path; one-try policy does not guarantee fallback",
+                            "Any intervening boot or changed before-image invalidates this proposal"],
+        "sources": [planner["SOURCE_LAYOUT"], planner["SOURCE_HAL"]],
+    }
+    identical(plan, expected, "complete plan")
+    if planner["source_hashes"]() != source_hashes:
+        raise Refused("source closure changed during validation")
+    return {"plan": plan, "plan_sha256": plan_sha256,
+            "validator_sha256": sha(Path(__file__).read_bytes()),
+            "before": before, "image": image, "sector": sector,
+            "expected_meid": bytes.fromhex(hardware["meid"]),
+            "expected_socid": bytes.fromhex(hardware["socid"]),
+            "expected_cid": bytes.fromhex(hardware["cid"]),
+            "device_binding": binding, "gpt_approved": False,
+            "live_hardware_identity_verified": False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True, help="private plan.json path")
+    parser.add_argument("--plan-sha256", required=True)
+    for name in ("backup-dir", "backup-manifest", "identity-snapshot", "hwparam", "artifact-dir", "probe-dir"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    args = parser.parse_args()
+    if args.plan.name != "plan.json":
+        raise Refused("--plan must name plan.json")
+    load_plan(args.plan.parent, args.plan_sha256, backup_dir=args.backup_dir,
+              backup_manifest=args.backup_manifest, identity_snapshot=args.identity_snapshot,
+              hwparam=args.hwparam, artifact_dir=args.artifact_dir, probe_dir=args.probe_dir)
+    print("Offline plan and source evidence validated; GPT and live execution are NOT approved")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, struct.error, EOFError, zlib.error) as error:
+        sys.exit(f"validate-stock-probe-plan: {error}")

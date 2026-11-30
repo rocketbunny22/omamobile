@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Offline continuity check for a successor to the one reviewed K51 proposal.
+
+Only six observed mutable partition hashes may change. This does not classify
+their contents as benign. Both capture passes, all protected bytes, hardware
+identity and the five proposed/before-image files are checked. The original
+strict and narrowly scoped GPT validators remain unchanged.
+
+The result is evidence, never permission to write. It cannot prove capture
+freshness, continuous DA ownership, a currently running Android slot, or the
+resident preloader's actual execution. Pinned static analysis supports only
+the intended stock-A target, not a new running-OS observation or boot promise.
+No hardware, network, subprocess, output writer or execution flag exists.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+ORIGINAL_PLAN_SHA256 = "21dee1a230fab28f775d12435bc6820449d255af16d773e5fd42670852e0760a"
+BOOT_AREAS_SHA256 = "d35bbdf281c729e251eed42bea1406ef0ff4e2f0134a3348689b4b9a64dd7732"
+HELPERS = {
+    "validate-stock-probe-plan": "156bc8d73947cee3a9184c71542271fee25788d75d3b94b999bef744fab07dad",
+    "validate-probe-gpt": "b0ca1d0d792ba9c42f2936ca594b732ca8f0f11639561132be1de0dd98315f0c",
+}
+MUTABLE = frozenset("nvdata nvcfg protect1 persist persist_lg p_persist_lg".split())
+WRITE_RANGES = [{"partition": "boot_b", "offset": 780140544, "bytes": 33554432},
+                {"partition": "para", "offset": 12584960, "bytes": 512}]
+SELECTION_EVIDENCE = {
+    "resident-preloader-evidence.json": "a0eac8bdced5595bf0a9632d747448e30b1703e776fef43e87f6f7ca43dab0d2",
+    "preloader-ab-evidence.json": "6a272693400bfc6fbad866cd33fde3a6f85b10dd653b8bd7dfd48b616259cf9b",
+    "RESIDENT-PRELOADER-AB.md": "3b7dca998f5c502d4ca822a6fa31c3685ff279cc442b1d3794dc393503b1bdb4",
+    "PRELOADER-AB.md": "b5e821f72c7c4269bde7a841f5f6ed0a0d1a3a93739085503c7658e107e0ce1b",
+}
+
+
+class Refused(ValueError):
+    pass
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def same(actual, expected, label):
+    if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise Refused(label + " changed")
+
+
+def load_helpers():
+    modules, sources = {}, {}
+    for name, expected in HELPERS.items():
+        path = ROOT / "tools/k51" / name
+        data = path.read_bytes()
+        if sha(data) != expected:
+            raise Refused("reviewed validator source changed")
+        namespace = {"__file__": str(path), "__name__": "k51_successor_offline_helper"}
+        exec(compile(data, str(path), "exec"), namespace)
+        modules[name] = namespace
+        sources[path] = data
+    return modules, sources
+
+
+def private_directory(path):
+    path = Path(path)
+    resolved = path.resolve()
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077
+            or resolved == ROOT or ROOT in resolved.parents):
+        raise Refused("capture directories must be private, outside checkout, and not symlinks")
+    return path
+
+
+def open_image(path, size):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stream = os.fdopen(fd, "rb")
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size != size:
+        stream.close()
+        raise Refused("capture image is not an exact-length private regular file")
+    return stream
+
+
+def check_pair(directory, name, record, original=None):
+    """Compare independent passes byte-for-byte; stream large private images."""
+    from contextlib import ExitStack
+    size = record["bytes"]
+    with ExitStack() as stack:
+        streams = [stack.enter_context(open_image(directory / side / (name + ".bin"), size))
+                   for side in ("first", "second")]
+        if original is not None:
+            streams.append(stack.enter_context(open_image(original / "first" / (name + ".bin"), size)))
+        digest = hashlib.sha256()
+        remaining = size
+        while remaining:
+            amount = min(remaining, 1024 * 1024)
+            chunks = [stream.read(amount) for stream in streams]
+            if len(chunks[0]) != amount or any(chunk != chunks[0] for chunk in chunks[1:]):
+                raise Refused("capture passes or protected bytes disagree: " + name)
+            digest.update(chunks[0])
+            remaining -= amount
+        if any(stream.read(1) for stream in streams) or digest.hexdigest() != record["sha256"]:
+            raise Refused("capture hash or length changed: " + name)
+
+
+def compare_manifests(original, fresh, required_names):
+    """Only captured NV content hashes and capture provenance may differ."""
+    if set(fresh) != set(original):
+        raise Refused("planning manifest field set changed")
+    for field in original:
+        if field not in ("partitions", "hardware_snapshot_sha256", "source_hashes"):
+            same(fresh[field], original[field], "planning manifest " + field)
+    if type(fresh["source_hashes"]) is not dict or not fresh["source_hashes"]:
+        raise Refused("missing capture source provenance")
+    for name, value in fresh["source_hashes"].items():
+        if type(name) is not str or not name or type(value) is not str or len(value) != 64:
+            raise Refused("invalid capture source provenance")
+        try:
+            if bytes.fromhex(value).hex() != value:
+                raise ValueError()
+        except ValueError:
+            raise Refused("invalid capture source SHA256") from None
+    parts = fresh["partitions"]
+    if type(parts) is not dict or set(parts) != set(required_names):
+        raise Refused("fresh capture must contain the exact 38 partitions")
+    changes = {}
+    for name, before in original["partitions"].items():
+        after = parts[name]
+        if type(after) is not dict or set(after) != {"offset", "bytes", "sha256"}:
+            raise Refused("unexpected partition record")
+        same({k: after[k] for k in ("offset", "bytes")},
+             {k: before[k] for k in ("offset", "bytes")}, "partition geometry: " + name)
+        if after["sha256"] != before["sha256"]:
+            if name not in MUTABLE:
+                raise Refused("protected partition changed: " + name)
+            changes[name] = {"before_sha256": before["sha256"], "after_sha256": after["sha256"]}
+    return changes
+
+
+def selection_evidence(directory, capture, boot_areas, bundle, read, unique, snapshots):
+    documents = {}
+    for name, expected in SELECTION_EVIDENCE.items():
+        path = Path(directory) / name
+        data = read(path, 1024 * 1024, expected)
+        snapshots[path] = data
+        if name.endswith(".json"):
+            documents[name] = json.loads(data, object_pairs_hook=unique)
+    resident = documents["resident-preloader-evidence.json"]
+    package = documents["preloader-ab-evidence.json"]
+    same(resident["package_sha256"], package["sha256"], "selection analysis package binding")
+    if resident["both_boot_area_pairs_verified"] is not True:
+        raise Refused("selection analysis lacks paired resident captures")
+    for name in ("emmc-boot1", "emmc-boot2"):
+        record = resident["regions"][name + ".bin"]
+        same(record["sha256"], boot_areas[name]["sha256"], "resident selection boot-area binding")
+        if (record["size"] != 4194304 or record["second_size"] != 4194304
+                or record["paired_equal"] is not True
+                or set(record["relevant_code_ranges_equal_package"]) != set(package["ranges"])
+                or any(value is not True for value in record["relevant_code_ranges_equal_package"].values())):
+            raise Refused("incomplete resident preloader selection analysis")
+        with open_image(capture / "first" / (name + ".bin"), 4194304) as stream:
+            for bounds in package["ranges"].values():
+                start, end = int(bounds["start"], 16), int(bounds["end_exclusive"], 16)
+                if not 0 <= start < end <= 4194304:
+                    raise Refused("selection code range is out of bounds")
+                stream.seek(start)
+                if sha(stream.read(end - start)) != bounds["sha256"]:
+                    raise Refused("resident selection code differs from reviewed analysis")
+    expected_slots = [
+        {"priority": 15, "tries_remaining": 1, "successful_boot": True, "verity_corrupted": False},
+        {"priority": 14, "tries_remaining": 0, "successful_boot": False, "verity_corrupted": False},
+    ]
+    same(bundle["plan"]["boot_control_before"]["slots"], expected_slots, "reviewed stock selection state")
+    para = bundle["before"]["para"]
+    if any(para[:32]) or para[2048 + 20] != 0:
+        raise Refused("pending boot command or legacy control migration state")
+    return {
+        "historical_android_slot": "a",
+        "historical_snapshot_sha256": bundle["plan"]["identity_snapshot_sha256"],
+        "stock_boot_a_firmware_and_control_unchanged": True,
+        "selection_analysis_sha256": SELECTION_EVIDENCE,
+        "resident_preloader_selection_code_verified": True,
+        "intended_stock_boot_target": "a",
+        "intended_target_basis": "Static reviewed resident selector with unchanged successful highest-priority A; not an observation of executing firmware.",
+        "fresh_android_slot_observed": False, "current_running_os_verified": False,
+        "resident_preloader_execution_verified": False, "successful_boot_or_fallback_proven": False,
+    }
+
+
+def validate_successor(*, original_plan_dir, original_plan_sha256, original_capture_dir,
+                       fresh_plan_dir, fresh_plan_sha256, fresh_capture_dir,
+                       identity_snapshot, artifact_dir, probe_dir, original_hwparam,
+                       fresh_hwparam, selection_evidence_dir):
+    if original_plan_sha256 != ORIGINAL_PLAN_SHA256:
+        raise Refused("only the reviewed original plan is accepted")
+    modules, sources = load_helpers()
+    loader = modules["validate-stock-probe-plan"]
+    gpt = modules["validate-probe-gpt"]
+    read = loader["read_private"]
+    snapshots = {}
+
+    def document(path, expected=None):
+        path = Path(path)
+        data = read(path, 1024 * 1024, expected)
+        snapshots[path] = data
+        value = json.loads(data, object_pairs_hook=loader["unique"])
+        if type(value) is not dict:
+            raise Refused("evidence document must be an object")
+        return value
+
+    original_capture_dir = private_directory(original_capture_dir)
+    fresh_capture_dir = private_directory(fresh_capture_dir)
+    if original_capture_dir.resolve() == fresh_capture_dir.resolve():
+        raise Refused("fresh capture must be a distinct directory")
+    if Path(original_plan_dir).resolve() == Path(fresh_plan_dir).resolve():
+        raise Refused("fresh plan must be a distinct directory")
+    original_plan = document(Path(original_plan_dir) / "plan.json", original_plan_sha256)
+    fresh_plan = document(Path(fresh_plan_dir) / "plan.json", fresh_plan_sha256)
+    original = document(original_capture_dir / "planning-manifest.json",
+                        gpt["REVIEWED_PLANNING_MANIFEST_SHA256"])
+    fresh = document(fresh_capture_dir / "planning-manifest.json", fresh_plan["backup_manifest_sha256"])
+    same(original_plan["backup_manifest_sha256"], gpt["REVIEWED_PLANNING_MANIFEST_SHA256"], "original manifest pin")
+    review = gpt["validate_probe_gpt"](original_capture_dir,
+        raw_manifest_sha256=gpt["REVIEWED_RAW_MANIFEST_SHA256"],
+        planning_manifest_sha256=gpt["REVIEWED_PLANNING_MANIFEST_SHA256"])
+    same(review["allowed_write_ranges"], WRITE_RANGES, "original GPT scope")
+    changes = compare_manifests(original, fresh, gpt["REQUIRED_NAMES"])
+    regions = {}
+    boot_areas = None
+    manifest_hashes = {}
+    for filename, expected in (("raw-gpt-manifest.json", gpt["REVIEWED_RAW_MANIFEST_SHA256"]),
+                               ("boot-area-manifest.json", BOOT_AREAS_SHA256)):
+        baseline = document(original_capture_dir / filename, expected)
+        successor = document(fresh_capture_dir / filename)
+        same(successor, baseline, filename)
+        regions.update(baseline)
+        if filename == "boot-area-manifest.json":
+            boot_areas = baseline
+        manifest_hashes[filename] = sha(snapshots[fresh_capture_dir / filename])
+    old_hw = document(original_hwparam, original["hardware_snapshot_sha256"])
+    new_hw = document(fresh_hwparam, fresh["hardware_snapshot_sha256"])
+    for field in ("hwcode", "meid", "socid", "cid"):
+        # Exact spelling is deliberately stricter than numeric/hex equivalence.
+        same(new_hw.get(field), old_hw.get(field), "physical hardware " + field)
+    manifests = {**fresh["partitions"], **regions}
+    if len(manifests) != 43:
+        raise Refused("capture region inventory is not exactly 43")
+    for directory in (original_capture_dir, fresh_capture_dir):
+        for side in ("first", "second"):
+            folder = private_directory(directory / side)
+            if {p.name for p in folder.iterdir()} != {name + ".bin" for name in manifests}:
+                raise Refused("capture pass has unexpected or missing files")
+    for name, record in manifests.items():
+        # Original partition pairs are also independently checked by load_plan.
+        # Boot areas need this extra check; GPT pairs already have the strict pin.
+        if name in regions:
+            check_pair(original_capture_dir, name, record)
+        check_pair(fresh_capture_dir, name, record,
+                   original=original_capture_dir if name not in MUTABLE else None)
+    bundles = []
+    for directory, plan_hash, capture, hardware in (
+            (original_plan_dir, original_plan_sha256, original_capture_dir, original_hwparam),
+            (fresh_plan_dir, fresh_plan_sha256, fresh_capture_dir, fresh_hwparam)):
+        bundles.append(loader["load_plan"](directory, plan_hash,
+            backup_dir=capture, backup_manifest=capture / "planning-manifest.json",
+            identity_snapshot=identity_snapshot, hwparam=hardware,
+            artifact_dir=artifact_dir, probe_dir=probe_dir))
+    original_bundle, fresh_bundle = bundles
+    old_plan, new_plan = original_bundle["plan"], fresh_bundle["plan"]
+    # The loader regenerates the complete canonical proposal and all metadata.
+    # Only these two evidence references may change in the accepted successor.
+    for field in old_plan:
+        if field not in ("backup_manifest_sha256", "hardware_snapshot_sha256"):
+            same(new_plan[field], old_plan[field], "reviewed proposal " + field)
+    for filename, length in loader["FILE_SIZES"].items():
+        before = read(Path(original_plan_dir) / filename, length, old_plan["files"][filename]["sha256"])
+        after = read(Path(fresh_plan_dir) / filename, length, new_plan["files"][filename]["sha256"])
+        if after != before:
+            raise Refused("reviewed binary proposal changed")
+    slot_evidence = selection_evidence(selection_evidence_dir, fresh_capture_dir, boot_areas,
+                                       fresh_bundle, read, loader["unique"], snapshots)
+    if any(path.read_bytes() != data for path, data in {**sources, **snapshots}.items()):
+        raise Refused("source or evidence changed during validation")
+    for name, digest in old_plan["source_sha256"].items():
+        if sha((ROOT / name).read_bytes()) != digest:
+            raise Refused("proposal source closure changed")
+    return {
+        "schema": 1, "device": "k51", "status": "offline_successor_evidence_validated",
+        "original_plan_sha256": original_plan_sha256, "successor_plan_sha256": fresh_plan_sha256,
+        "original_backup_manifest_sha256": original_plan["backup_manifest_sha256"],
+        "backup_manifest_sha256": fresh_plan["backup_manifest_sha256"],
+        "raw_gpt_manifest_sha256": manifest_hashes["raw-gpt-manifest.json"],
+        "boot_area_manifest_sha256": manifest_hashes["boot-area-manifest.json"],
+        "original_hardware_snapshot_sha256": original["hardware_snapshot_sha256"],
+        "hardware_snapshot_sha256": fresh["hardware_snapshot_sha256"],
+        "identity_snapshot_sha256": old_plan["identity_snapshot_sha256"],
+        "device_binding": new_plan["device_binding"], "changed_mutable_partitions": changes,
+        "regions": manifests, "capture_source_sha256": fresh["source_hashes"],
+        "proposal_source_sha256": old_plan["source_sha256"],
+        "validator_sha256": sha(Path(__file__).read_bytes()), "helper_sha256": HELPERS,
+        "all_43_pairs_match": True, "protected_bytes_unchanged": True,
+        "all_five_plan_binaries_unchanged": True, "gpt_mirror_verified": False,
+        "allowed_write_ranges": WRITE_RANGES,
+        "slot_evidence": slot_evidence,
+        "capture_session_continuity_verified": False, "physical_device_verified": False,
+        "live_execution_authorized": False, "gpt_repair_allowed": False, "nv_writes_allowed": False,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("original-plan-dir", "original-plan-sha256", "original-capture-dir",
+                 "fresh-plan-dir", "fresh-plan-sha256", "fresh-capture-dir", "identity-snapshot",
+                 "artifact-dir", "probe-dir", "original-hwparam", "fresh-hwparam", "selection-evidence-dir"):
+        parser.add_argument("--" + name, required=True)
+    result = validate_successor(**vars(parser.parse_args()))
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        sys.exit("validate-probe-successor: " + str(error))

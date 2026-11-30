@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Repack an unsigned K51 ARMv7 diagnostic boot image entirely offline.
+
+Requires a full, hashed 32 MiB stock boot-partition backup and the hashed
+manifest/archive from build-initramfs. Preserves stock kernel, device tree,
+addresses, command line and other boot components. Replaces only the ramdisk,
+its size, the legacy image checksum, and a recovery-DTBO offset if applicable.
+
+Old AVB metadata is removed and the whole partition-sized output is zero
+padded, including its final footer area. This is NOT a signed image and does
+not update any external vbmeta descriptor. Bootloader acceptance, watchdog
+behavior and recovery must be validated separately. No external commands,
+USB operations, signing, flashing, or phone access are performed.
+"""
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import runpy
+import stat
+import struct
+import sys
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+PARTITION_SIZE = 32 * 1024 * 1024
+HEADER_SIZE = 1660
+PAGE_SIZE = 2048
+MAX_ARCHIVE = 16 * 1024 * 1024
+SECTION_FIELDS = (("kernel", 8), ("ramdisk", 16), ("second", 24),
+                  ("recovery_dtbo", 1632), ("dtb", 1648))
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def checked_read(path, expected, maximum):
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        raise ValueError("expected SHA256 must contain exactly 64 hexadecimal digits")
+    with path.open("rb") as stream:
+        data = stream.read(maximum + 1)
+    if len(data) > maximum:
+        raise ValueError(f"input exceeds its size limit: {path}")
+    if digest(data) != expected.lower():
+        raise ValueError(f"SHA256 mismatch: {path}")
+    return data
+
+
+def align(size):
+    return (size + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE
+
+
+def legacy_id(components):
+    checksum = hashlib.sha1()
+    for name, _ in SECTION_FIELDS:
+        value = components[name]
+        checksum.update(value)
+        checksum.update(struct.pack("<I", len(value)))
+    return checksum.digest() + bytes(12)
+
+
+def parse_boot(data, partition_size):
+    if partition_size != PARTITION_SIZE or len(data) != partition_size:
+        raise ValueError("K51 requires a complete, exactly 32 MiB boot-partition image")
+    if data[:8] != b"ANDROID!":
+        raise ValueError("not an Android boot image")
+    if struct.unpack_from("<I", data, 40)[0] != 2:
+        raise ValueError("only Android boot header v2 is supported")
+    if struct.unpack_from("<I", data, 36)[0] != PAGE_SIZE:
+        raise ValueError("the K51 boot page size must be 2048")
+    if struct.unpack_from("<I", data, 1644)[0] != HEADER_SIZE:
+        raise ValueError("unexpected Android v2 header size")
+    command_line = data[64:576].split(b"\0", 1)[0] + data[608:1632].split(b"\0", 1)[0]
+    tokens = command_line.split()
+    if tokens.count(b"androidboot.hardware=mdh30xlm") != 1 or tokens.count(b"bootopt=64S3,32N2,32N2") != 1:
+        raise ValueError("stock header does not identify the K51 ARM32 boot configuration")
+    if any(token == b"skip_initramfs" or token.startswith((b"skip_initramfs=", b"init=", b"rdinit=")) for token in tokens):
+        raise ValueError("unexpected init selection in stock command line; investigate before repacking")
+    components = {}
+    offsets = {}
+    position = PAGE_SIZE
+    for name, offset in SECTION_FIELDS:
+        size = struct.unpack_from("<I", data, offset)[0]
+        if position + align(size) > partition_size - 64:
+            raise ValueError(f"{name} exceeds the partition boundary")
+        if name == "recovery_dtbo":
+            declared = struct.unpack_from("<Q", data, 1636)[0]
+            if declared != (position if size else 0):
+                raise ValueError("unexpected recovery DTBO placement")
+        components[name] = data[position:position + size]
+        offsets[name] = position
+        if any(data[position + size:position + align(size)]):
+            raise ValueError(f"unrecognized nonzero padding after {name}")
+        position += align(size)
+    kernel = components["kernel"]
+    if len(kernel) < 48 or struct.unpack_from("<I", kernel, 36)[0] != 0x016F2818:
+        raise ValueError("stock kernel is not an ARM zImage")
+    if not components["ramdisk"].startswith(b"\x1f\x8b"):
+        raise ValueError("expected a gzip stock ramdisk")
+    dtb = components["dtb"]
+    if len(dtb) < 64:
+        raise ValueError("missing stock Android DT table")
+    magic, total, header, entry, count, entries, page, version = struct.unpack_from(
+        ">8I", dtb)
+    if (magic, total, header, entry, count, entries, page, version) != (
+            0xD7B7AB1E, len(dtb), 32, 32, 1, 32, PAGE_SIZE, 0):
+        raise ValueError("unexpected K51 Android DT table layout")
+    dt_size, dt_offset = struct.unpack_from(">II", dtb, 32)
+    if dt_offset != 64 or dt_size < 40 or dt_offset + dt_size != len(dtb):
+        raise ValueError("invalid stock device-tree entry")
+    if dtb[dt_offset:dt_offset + 4] != b"\xd0\x0d\xfe\xed":
+        raise ValueError("stock DT table does not contain an FDT")
+    _, total, tree, strings, reservations, version, compatible, _, names, nodes = struct.unpack_from(
+        ">10I", dtb, dt_offset)
+    if (total != dt_size or (version, compatible) != (17, 16)
+            or reservations < 40 or reservations % 8 or tree % 4
+            or not reservations + 16 <= tree <= strings <= total
+            or nodes < 16 or tree + nodes > strings or strings + names > total):
+        raise ValueError("invalid stock FDT header bounds")
+    reservation_end = reservations
+    while reservation_end + 16 <= tree:
+        record = dtb[dt_offset + reservation_end:dt_offset + reservation_end + 16]
+        reservation_end += 16
+        if not any(record):
+            break
+    else:
+        raise ValueError("unterminated stock FDT reservation map")
+    if data[576:608] != legacy_id(components):
+        raise ValueError("stock legacy boot-image checksum does not match its components")
+    avb = None
+    tail_end = partition_size
+    if data[-64:-60] == b"AVBf":
+        _, major, minor, original_size, vbmeta_offset, vbmeta_size, reserved = struct.unpack(
+            ">4sIIQQQ28s", data[-64:])
+        if (major, minor) != (1, 0) or any(reserved) or original_size != position:
+            raise ValueError("unexpected AVB footer version or original-image extent")
+        if vbmeta_offset < position or vbmeta_size < 256 or vbmeta_offset + vbmeta_size > partition_size - 64:
+            raise ValueError("AVB metadata is outside its declared image extent")
+        metadata = data[vbmeta_offset:vbmeta_offset + vbmeta_size]
+        magic, _, _, auth, auxiliary, algorithm = struct.unpack_from(">4sIIQQI", metadata)
+        if magic != b"AVB0" or 256 + auth + auxiliary != vbmeta_size:
+            raise ValueError("invalid AVB metadata header")
+        if any(data[position:vbmeta_offset]) or any(data[vbmeta_offset + vbmeta_size:-64]):
+            raise ValueError("unrecognized data outside boot components and AVB metadata")
+        avb = {"original_image_size": original_size, "vbmeta_offset": vbmeta_offset,
+               "vbmeta_size": vbmeta_size, "algorithm_type": algorithm,
+               "vbmeta_sha256": digest(metadata), "verification_performed": False}
+        tail_end = position
+    if any(data[position:tail_end]):
+        raise ValueError("unrecognized nonzero boot-image trailer; refusing to discard it")
+    return {"header": data[:PAGE_SIZE], "components": components, "offsets": offsets,
+            "payload_size": position, "avb": avb}
+
+
+def parse_newc(data):
+    records = {}
+    position = 0
+    for _ in range(32):
+        if data[position:position + 6] != b"070701" or position + 110 > len(data):
+            raise ValueError("invalid newc header")
+        numeric = data[position + 6:position + 110]
+        if not re.fullmatch(rb"[0-9a-fA-F]{104}", numeric):
+            raise ValueError("invalid newc numeric field")
+        values = [int(numeric[8 * i:8 * (i + 1)], 16) for i in range(13)]
+        size, namesize = values[6], values[11]
+        if namesize < 2 or namesize > 256 or size > MAX_ARCHIVE:
+            raise ValueError("invalid newc member size")
+        name_start = position + 110
+        name_end = name_start + namesize
+        if name_end > len(data) or data[name_end - 1] != 0:
+            raise ValueError("truncated newc member name")
+        name = data[name_start:name_end - 1].decode("ascii")
+        content_start = (name_end + 3) & ~3
+        position = (content_start + size + 3) & ~3
+        if position > len(data):
+            raise ValueError("truncated newc member")
+        if name == "TRAILER!!!":
+            if size or any(data[position:]):
+                raise ValueError("unexpected data after newc trailer")
+            return records
+        if name in records or not name or name.startswith("/") or any(
+                part in ("", ".", "..") for part in name.split("/")):
+            raise ValueError("duplicate or unsafe newc member name")
+        records[name] = (values, data[content_start:content_start + size])
+    raise ValueError("too many newc members or missing trailer")
+
+
+def validate_probe(compressed, manifest):
+    if (manifest.get("format"), manifest.get("device"), manifest.get("architecture"),
+            manifest.get("persistent_storage_mounts"), manifest.get("boot_image_created")) != (
+            1, "k51", "armv7", False, False):
+        raise ValueError("not a K51 ARMv7 diagnostic manifest")
+    if digest(compressed) != manifest.get("initramfs_sha256"):
+        raise ValueError("probe manifest does not match initramfs")
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+        raw = stream.read(MAX_ARCHIVE + 1)
+    if len(raw) > MAX_ARCHIVE:
+        raise ValueError("probe archive exceeds unpacked limit")
+    records = parse_newc(raw)
+    if "bin/busybox" not in records:
+        raise ValueError("probe lacks BusyBox")
+    payload = records["bin/busybox"][1]
+    if digest(payload) != manifest.get("busybox_sha256"):
+        raise ValueError("BusyBox does not match probe manifest")
+    # Reuse the existing builder's ELF checks and canonical archive format.
+    # This loads only a fixed repository Python module, never supplied code.
+    helpers = runpy.run_path(str(ROOT / "tools/k51/build-initramfs"))
+    helpers["validate_elf"](payload)
+    entries = [(name, stat.S_IFDIR | 0o755, b"", 0, 0)
+               for name in ("bin", "dev", "proc", "sys", "run", "config", "lib", "lib/k51")]
+    entries += [("bin/busybox", stat.S_IFREG | 0o755, payload, 0, 0),
+                ("bin/sh", stat.S_IFLNK | 0o777, b"busybox", 0, 0),
+                ("dev/console", stat.S_IFCHR | 0o600, b"", 5, 1),
+                ("dev/null", stat.S_IFCHR | 0o666, b"", 1, 3),
+                ("dev/kmsg", stat.S_IFCHR | 0o600, b"", 1, 11)]
+    sources = {"init": ROOT / "device/k51/initramfs/init",
+               "lib/k51/storage-guard.sh": ROOT / "device/k51/initramfs/storage-guard.sh"}
+    if set(manifest.get("sources", {})) != set(sources):
+        raise ValueError("unexpected probe script list")
+    for name, source in sources.items():
+        contents = source.read_bytes()
+        if digest(contents) != manifest["sources"][name]:
+            raise ValueError(f"probe is stale or has different script content: {name}")
+        entries.append((name, stat.S_IFREG | (0o755 if name == "init" else 0o644), contents, 0, 0))
+    if raw != helpers["archive"](entries):
+        raise ValueError("probe archive differs from canonical diagnostics: files, nodes, modes or scripts")
+    if not re.fullmatch(r"[0-9a-f]{64}", manifest.get("kernel_config_sha256", "")):
+        raise ValueError("probe lacks valid kernel-config provenance")
+
+
+def repack(stock, ramdisk):
+    header = bytearray(stock["header"])
+    components = dict(stock["components"], ramdisk=ramdisk)
+    struct.pack_into("<I", header, 16, len(ramdisk))
+    header[576:608] = legacy_id(components)
+    position = PAGE_SIZE
+    for name, _ in SECTION_FIELDS:
+        if name == "recovery_dtbo":
+            struct.pack_into("<Q", header, 1636, position if components[name] else 0)
+        position += align(len(components[name]))
+    if position > PARTITION_SIZE - 64:
+        raise ValueError("repacked components exceed the K51 boot partition")
+    output = bytearray(header)
+    for name, _ in SECTION_FIELDS:
+        output += components[name]
+        output += bytes(-len(output) % PAGE_SIZE)
+    output += bytes(PARTITION_SIZE - len(output))
+    verified = parse_boot(bytes(output), PARTITION_SIZE)
+    for name, _ in SECTION_FIELDS:
+        if name != "ramdisk" and verified["components"][name] != stock["components"][name]:
+            raise ValueError(f"internal verification failed: changed {name}")
+    # Every header byte except these required layout/checksum fields must match.
+    comparison = bytearray(verified["header"])
+    for first, last in ((16, 20), (576, 608), (1636, 1644)):
+        comparison[first:last] = stock["header"][first:last]
+    if comparison != stock["header"] or verified["avb"] is not None:
+        raise ValueError("internal verification failed: header or stale AVB metadata")
+    return bytes(output), verified
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--stock-boot", type=Path, required=True)
+    parser.add_argument("--stock-sha256", required=True)
+    parser.add_argument("--probe-dir", type=Path, required=True)
+    parser.add_argument("--probe-manifest-sha256", required=True)
+    parser.add_argument("--initramfs-sha256", required=True)
+    parser.add_argument("--partition-size", type=lambda value: int(value, 0), required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    if args.out.exists() or args.out.is_symlink():
+        raise ValueError("output must be a new directory")
+    stock_data = checked_read(args.stock_boot, args.stock_sha256, PARTITION_SIZE)
+    stock = parse_boot(stock_data, args.partition_size)
+    manifest_data = checked_read(args.probe_dir / "manifest.json", args.probe_manifest_sha256, 65536)
+    manifest = json.loads(manifest_data)
+    if not isinstance(manifest, dict):
+        raise ValueError("probe manifest must be an object")
+    ramdisk = checked_read(args.probe_dir / "initramfs.cpio.gz", args.initramfs_sha256, MAX_ARCHIVE)
+    validate_probe(ramdisk, manifest)
+    output, verified = repack(stock, ramdisk)
+    provenance = {
+        "format": 1, "device": "k51", "status": "unsigned diagnostic image; NOT boot-tested",
+        "builder_sha256": digest(Path(__file__).read_bytes()),
+        "probe_validator_sha256": digest((ROOT / "tools/k51/build-initramfs").read_bytes()),
+        "stock_sha256": digest(stock_data), "probe_manifest_sha256": digest(manifest_data),
+        "initramfs_sha256": digest(ramdisk), "partition_size": PARTITION_SIZE,
+        "image_sha256": digest(output), "payload_size": verified["payload_size"],
+        "preserved_components": {name: digest(value) for name, value in stock["components"].items()
+                                 if name != "ramdisk"},
+        "original_avb": stock["avb"], "output_avb_footer": False,
+        "external_vbmeta_updated": False, "zero_padded_to_partition_size": True,
+        "header_changes": ["ramdisk_size", "legacy_sha1_id", "recovery_dtbo_offset_if_present"],
+        "stock_cmdline_preserved": True, "bootloader_added_cmdline_verified": False,
+        "kernel_config_sha256": manifest["kernel_config_sha256"],
+    }
+    args.out.mkdir(mode=0o700)
+    for name, contents in (("boot-probe-unsigned.img", output),
+                           ("manifest.json", (json.dumps(provenance, indent=2) + "\n").encode()),
+                           ("SHA256SUMS", f"{digest(output)}  boot-probe-unsigned.img\n".encode())):
+        with (args.out / name).open("xb") as stream:
+            stream.write(contents)
+        (args.out / name).chmod(0o600)
+    print(f"Built {args.out / 'boot-probe-unsigned.img'}; unsigned and NOT boot-tested")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, struct.error, EOFError, zlib.error) as error:
+        sys.exit(f"build-stock-probe: {error}")

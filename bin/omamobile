@@ -91,6 +91,8 @@ Usage: [DEVICE=<codename>] omamobile <command>
                    fallback behavior follows the device's boot method)
   flash            Flash the experiment images to slot B and boot them
                    (--from-slot-a: a development phone that fell back to stock on slot A)
+                   K51: --experimental-k51-stock-probe --plan-only <evidence arguments>
+                   prepares a private offline proposal only; no writer is implemented
   push             Write the images into slot B from the running phone over SSH,
                    verify them, and reboot into them (no fastboot)
   kernel-shell     Open a shell in the build environment, in the kernel tree
@@ -1272,6 +1274,14 @@ cmd_fastboot() {
 
 cmd_flash() {
   local img="$KERNEL_OUT/images" p from_a=0
+  if [[ ${1:-} == --experimental-k51-stock-probe ]]; then
+    load_device
+    [[ $DEVICE == k51 && $DEV_BOOT_METHOD == ram-only ]] \
+      || die "experimental stock probe is restricted to the K51 ram-only descriptor"
+    shift
+    [[ ${1:-} == --plan-only ]] || die "K51 stock probe supports only --plan-only; no writer is implemented"
+    exec python3 "$ROOT/tools/k51/plan-stock-probe" "$@"
+  fi
   case ${1:-} in
     "") ;;
     --from-slot-a) from_a=1 ;;

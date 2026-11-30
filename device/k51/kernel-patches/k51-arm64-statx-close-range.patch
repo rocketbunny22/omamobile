@@ -1,0 +1,313 @@
+Subject: [PATCH] k51: backport statx mount IDs and close_range
+
+Provide the path identity and fd cleanup APIs required by current
+systemd. Adapt commit fa2fcf4f1df1 ("statx: add mount ID") and the
+close_range helpers from Linux 5.15 stable source revision
+29c6cdaac04a6989a7ed4ae4275ce4244e617f58. Preserve the vendor dup_fd
+API by copying the complete table for UNSHARE. Wire syscall 436 for
+ARM64 and its AArch32 compatibility table. The new mount API remains
+out of scope.
+---
+diff --git a/arch/arm64/include/asm/unistd.h b/arch/arm64/include/asm/unistd.h
+--- a/arch/arm64/include/asm/unistd.h
++++ b/arch/arm64/include/asm/unistd.h
+@@ -49,7 +49,7 @@
+ #define __ARM_NR_compat_set_tls		(__ARM_NR_COMPAT_BASE + 5)
+ #define __ARM_NR_COMPAT_END		(__ARM_NR_COMPAT_BASE + 0x800)
+ 
+-#define __NR_compat_syscalls		435
++#define __NR_compat_syscalls		437
+ #endif
+ 
+ #define __ARCH_WANT_SYS_CLONE
+diff --git a/arch/arm64/include/asm/unistd32.h b/arch/arm64/include/asm/unistd32.h
+--- a/arch/arm64/include/asm/unistd32.h
++++ b/arch/arm64/include/asm/unistd32.h
+@@ -823,6 +823,8 @@
+ __SYSCALL(__NR_pidfd_send_signal, sys_pidfd_send_signal)
+ #define __NR_pidfd_open 434
+ __SYSCALL(__NR_pidfd_open, sys_pidfd_open)
++#define __NR_close_range 436
++__SYSCALL(__NR_close_range, sys_close_range)
+ 
+ /*
+  * Please add new compat syscalls above this comment and update
+diff --git a/fs/file.c b/fs/file.c
+--- a/fs/file.c
++++ b/fs/file.c
+@@ -18,6 +18,9 @@
+ #include <linux/bitops.h>
+ #include <linux/spinlock.h>
+ #include <linux/rcupdate.h>
++#include <linux/bitmap.h>
++#include <linux/close_range.h>
++#include <linux/nospec.h>
+ 
+ unsigned int sysctl_nr_open __read_mostly = 1024*1024;
+ unsigned int sysctl_nr_open_min = BITS_PER_LONG;
+@@ -640,6 +643,130 @@
+ 	return -EBADF;
+ }
+ EXPORT_SYMBOL(__close_fd); /* for ksys_close() */
++
++/* close_range helpers adapted from Linux 5.15 stable, commit
++ * 29c6cdaac04a6989a7ed4ae4275ce4244e617f58. The full-table
++ * vendor dup_fd API replaces only the stable copy optimization.
++ */
++static struct file *pick_file_for_range(struct files_struct *files, unsigned int fd)
++{
++	struct file *file;
++	struct fdtable *fdt;
++
++	spin_lock(&files->file_lock);
++	fdt = files_fdtable(files);
++	if (fd >= fdt->max_fds) {
++		file = ERR_PTR(-EINVAL);
++		goto out_unlock;
++	}
++	fd = array_index_nospec(fd, fdt->max_fds);
++	file = fdt->fd[fd];
++	if (!file) {
++		file = ERR_PTR(-EBADF);
++		goto out_unlock;
++	}
++	rcu_assign_pointer(fdt->fd[fd], NULL);
++	__put_unused_fd(files, fd);
++
++out_unlock:
++	spin_unlock(&files->file_lock);
++	return file;
++}
++
++static inline unsigned int last_fd(struct fdtable *fdt)
++{
++	return fdt->max_fds - 1;
++}
++
++static inline void __range_cloexec(struct files_struct *cur_fds,
++				   unsigned int fd, unsigned int max_fd)
++{
++	struct fdtable *fdt;
++
++	/* make sure we're using the correct maximum value */
++	spin_lock(&cur_fds->file_lock);
++	fdt = files_fdtable(cur_fds);
++	max_fd = min(last_fd(fdt), max_fd);
++	if (fd <= max_fd)
++		bitmap_set(fdt->close_on_exec, fd, max_fd - fd + 1);
++	spin_unlock(&cur_fds->file_lock);
++}
++
++static inline void __range_close(struct files_struct *cur_fds, unsigned int fd,
++				 unsigned int max_fd)
++{
++	while (fd <= max_fd) {
++		struct file *file;
++
++		file = pick_file_for_range(cur_fds, fd++);
++		if (!IS_ERR(file)) {
++			/* found a valid file to close */
++			filp_close(file, cur_fds);
++			cond_resched();
++			continue;
++		}
++
++		/* beyond the last fd in that table */
++		if (PTR_ERR(file) == -EINVAL)
++			return;
++	}
++}
++
++/**
++ * __close_range() - Close all file descriptors in a given range.
++ *
++ * @fd:     starting file descriptor to close
++ * @max_fd: last file descriptor to close
++ * @flags: CLOSE_RANGE_UNSHARE and/or CLOSE_RANGE_CLOEXEC
++ *
++ * This closes a range of file descriptors. All file descriptors
++ * from @fd up to and including @max_fd are closed.
++ */
++int __close_range(unsigned int fd, unsigned int max_fd, unsigned int flags)
++{
++	struct task_struct *me = current;
++	struct files_struct *cur_fds = me->files, *fds = NULL;
++
++	if (flags & ~(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))
++		return -EINVAL;
++
++	if (fd > max_fd)
++		return -EINVAL;
++
++	if ((flags & CLOSE_RANGE_UNSHARE) && atomic_read(&cur_fds->count) > 1) {
++		int error;
++
++		/* The vendor dup_fd copies the full table. Avoid range-end
++		 * arithmetic and retain all descriptors for CLOEXEC.
++		 */
++		fds = dup_fd(cur_fds, &error);
++		if (!fds)
++			return error;
++		/*
++		 * We used to share our file descriptor table, and have now
++		 * created a private one, make sure we're using it below.
++		 */
++		swap(cur_fds, fds);
++	}
++
++	if (flags & CLOSE_RANGE_CLOEXEC)
++		__range_cloexec(cur_fds, fd, max_fd);
++	else
++		__range_close(cur_fds, fd, max_fd);
++
++	if (fds) {
++		/*
++		 * We're done closing the files we were supposed to. Time to install
++		 * the new file descriptor table and drop the old one.
++		 */
++		task_lock(me);
++		me->files = cur_fds;
++		task_unlock(me);
++		put_files_struct(fds);
++	}
++
++	return 0;
++}
+ 
+ void do_close_on_exec(struct files_struct *files)
+ {
+diff --git a/fs/open.c b/fs/open.c
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -1210,6 +1210,12 @@
+ 	return retval;
+ }
+ 
++SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
++		unsigned int, flags)
++{
++	return __close_range(fd, max_fd, flags);
++}
++
+ /*
+  * This routine simulates a hangup on the tty, to arrange that users
+  * are given clean terminals at login time.
+diff --git a/fs/stat.c b/fs/stat.c
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -20,6 +20,8 @@
+ 
+ #include <linux/uaccess.h>
+ #include <asm/unistd.h>
++
++#include "mount.h"
+ 
+ /**
+  * generic_fillattr - Fill in the basic attributes from the inode struct
+@@ -187,6 +189,8 @@
+ 		goto out;
+ 
+ 	error = vfs_getattr(&path, stat, request_mask, flags);
++	stat->mnt_id = real_mount(path.mnt)->mnt_id;
++	stat->result_mask |= STATX_MNT_ID;
+ 	path_put(&path);
+ 	if (retry_estale(error, lookup_flags)) {
+ 		lookup_flags |= LOOKUP_REVAL;
+@@ -548,6 +552,7 @@
+ 	tmp.stx_rdev_minor = MINOR(stat->rdev);
+ 	tmp.stx_dev_major = MAJOR(stat->dev);
+ 	tmp.stx_dev_minor = MINOR(stat->dev);
++	tmp.stx_mnt_id = stat->mnt_id;
+ 
+ 	return copy_to_user(buffer, &tmp, sizeof(tmp)) ? -EFAULT : 0;
+ }
+diff --git a/include/linux/fdtable.h b/include/linux/fdtable.h
+--- a/include/linux/fdtable.h
++++ b/include/linux/fdtable.h
+@@ -109,6 +109,7 @@
+ void put_files_struct(struct files_struct *fs);
+ void reset_files_struct(struct files_struct *);
+ int unshare_files(struct files_struct **);
++int __close_range(unsigned int fd, unsigned int max_fd, unsigned int flags);
+ struct files_struct *dup_fd(struct files_struct *, int *) __latent_entropy;
+ void do_close_on_exec(struct files_struct *);
+ int iterate_fd(struct files_struct *, unsigned,
+diff --git a/include/linux/stat.h b/include/linux/stat.h
+--- a/include/linux/stat.h
++++ b/include/linux/stat.h
+@@ -47,6 +47,7 @@
+ 	struct timespec64 ctime;
+ 	struct timespec64 btime;			/* File creation time */
+ 	u64		blocks;
++	u64		mnt_id;
+ };
+ 
+ #endif
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -422,6 +422,8 @@
+ asmlinkage long sys_openat(int dfd, const char __user *filename, int flags,
+ 			   umode_t mode);
+ asmlinkage long sys_close(unsigned int fd);
++asmlinkage long sys_close_range(unsigned int fd, unsigned int max_fd,
++				unsigned int flags);
+ asmlinkage long sys_vhangup(void);
+ 
+ /* fs/pipe.c */
+diff --git a/include/uapi/asm-generic/unistd.h b/include/uapi/asm-generic/unistd.h
+--- a/include/uapi/asm-generic/unistd.h
++++ b/include/uapi/asm-generic/unistd.h
+@@ -740,9 +740,11 @@
+ __SYSCALL(__NR_pidfd_send_signal, sys_pidfd_send_signal)
+ #define __NR_pidfd_open 434
+ __SYSCALL(__NR_pidfd_open, sys_pidfd_open)
++#define __NR_close_range 436
++__SYSCALL(__NR_close_range, sys_close_range)
+ 
+ #undef __NR_syscalls
+-#define __NR_syscalls 435
++#define __NR_syscalls 437
+ 
+ /*
+  * 32 bit systems traditionally used different
+diff --git a/include/uapi/linux/close_range.h b/include/uapi/linux/close_range.h
+new file mode 100644
+--- /dev/null
++++ b/include/uapi/linux/close_range.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_CLOSE_RANGE_H
++#define _UAPI_LINUX_CLOSE_RANGE_H
++
++/* Unshare the file descriptor table before closing file descriptors. */
++#define CLOSE_RANGE_UNSHARE	(1U << 1)
++
++/* Set the FD_CLOEXEC bit instead of closing the file descriptor. */
++#define CLOSE_RANGE_CLOEXEC	(1U << 2)
++
++#endif /* _UAPI_LINUX_CLOSE_RANGE_H */
++
+diff --git a/include/uapi/linux/stat.h b/include/uapi/linux/stat.h
+--- a/include/uapi/linux/stat.h
++++ b/include/uapi/linux/stat.h
+@@ -123,7 +123,10 @@
+ 	__u32	stx_dev_major;	/* ID of device containing file [uncond] */
+ 	__u32	stx_dev_minor;
+ 	/* 0x90 */
+-	__u64	__spare2[14];	/* Spare space for future expansion */
++	__u64	stx_mnt_id;
++	__u64	__spare2;
++	/* 0xa0 */
++	__u64	__spare3[12];	/* Spare space for future expansion */
+ 	/* 0x100 */
+ };
+ 
+@@ -148,6 +151,7 @@
+ #define STATX_BLOCKS		0x00000400U	/* Want/got stx_blocks */
+ #define STATX_BASIC_STATS	0x000007ffU	/* The stuff in the normal stat struct */
+ #define STATX_BTIME		0x00000800U	/* Want/got stx_btime */
++#define STATX_MNT_ID		0x00001000U	/* Got stx_mnt_id */
+ #define STATX_ALL		0x00000fffU	/* All currently supported flags */
+ #define STATX__RESERVED		0x80000000U	/* Reserved for future struct statx expansion */
+ 

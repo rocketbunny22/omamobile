@@ -1,0 +1,49 @@
+--- a/include/net/netns/ipv6.h
++++ b/include/net/netns/ipv6.h
+@@ -14,6 +14,7 @@
+ struct netns_sysctl_ipv6 {
+ #ifdef CONFIG_SYSCTL
+ 	struct ctl_table_header *hdr;
++	struct ctl_table_header *optr_hdr;
+ 	struct ctl_table_header *route_hdr;
+ 	struct ctl_table_header *icmp_hdr;
+ 	struct ctl_table_header *frags_hdr;
+--- a/net/ipv6/sysctl_net_ipv6.c
++++ b/net/ipv6/sysctl_net_ipv6.c
+@@ -214,7 +214,6 @@
+ 	struct ctl_table *ipv6_table;
+ 	struct ctl_table *ipv6_route_table;
+ 	struct ctl_table *ipv6_icmp_table;
+-	struct ctl_table_header *vzw_hdr;
+ 	int err;
+ 
+ 	err = -ENOMEM;
+@@ -251,8 +250,8 @@
+ 	if (!net->ipv6.sysctl.hdr)
+ 		goto out_ipv6_icmp_table;
+ 
+-	vzw_hdr = register_net_sysctl(net, "net", net_table);
+-	if (!vzw_hdr)
++	net->ipv6.sysctl.optr_hdr = register_net_sysctl(net, "net", net_table);
++	if (!net->ipv6.sysctl.optr_hdr)
+ 		pr_info("[mtk_net] register net sysctl optr is fail.\n");
+ 
+ 	net->ipv6.sysctl.route_hdr =
+@@ -271,6 +270,8 @@
+ out_unregister_route_table:
+ 	unregister_net_sysctl_table(net->ipv6.sysctl.route_hdr);
+ out_unregister_ipv6_table:
++	if (net->ipv6.sysctl.optr_hdr)
++		unregister_net_sysctl_table(net->ipv6.sysctl.optr_hdr);
+ 	unregister_net_sysctl_table(net->ipv6.sysctl.hdr);
+ out_ipv6_icmp_table:
+ 	kfree(ipv6_icmp_table);
+@@ -291,6 +292,8 @@
+ 	ipv6_route_table = net->ipv6.sysctl.route_hdr->ctl_table_arg;
+ 	ipv6_icmp_table = net->ipv6.sysctl.icmp_hdr->ctl_table_arg;
+ 
++	if (net->ipv6.sysctl.optr_hdr)
++		unregister_net_sysctl_table(net->ipv6.sysctl.optr_hdr);
+ 	unregister_net_sysctl_table(net->ipv6.sysctl.icmp_hdr);
+ 	unregister_net_sysctl_table(net->ipv6.sysctl.route_hdr);
+ 	unregister_net_sysctl_table(net->ipv6.sysctl.hdr);

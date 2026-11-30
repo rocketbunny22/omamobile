@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Build an offline ARMv7 diagnostic cpio; never package or flash boot images.
+
+Supply a trusted static ARM EABI5 BusyBox, its SHA256, and the stock kernel
+configuration. A fresh output directory receives a deterministic gzip/newc
+archive and provenance. No root, container, phone, or network is needed.
+"""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import sys
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+REQUIRED_CONFIG = (
+    'ARM', 'BLK_DEV_INITRD', 'RD_GZIP', 'BINFMT_ELF', 'PROC_FS', 'SYSFS',
+    'TMPFS', 'CONFIGFS_FS', 'USB_GADGET', 'USB_CONFIGFS', 'USB_CONFIGFS_ACM',
+)
+APPLETS = ('sh', 'mount', 'mknod', 'sleep', 'mkdir', 'chmod', 'rm', 'blockdev',
+           'touch', 'tr', 'ln', 'uname', 'cat', 'kill')
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def validate_elf(data):
+    if len(data) < 52 or data[:7] != b'\x7fELF\x01\x01\x01':
+        raise ValueError('BusyBox must be a little-endian ELF32 binary')
+    kind, machine, version = struct.unpack_from('<HHI', data, 16)
+    if kind != 2 or machine != 40 or version != 1:
+        raise ValueError('BusyBox must be a static ARM executable (not AArch64/x86)')
+    phoff = struct.unpack_from('<I', data, 28)[0]
+    flags = struct.unpack_from('<I', data, 36)[0]
+    phsize, count = struct.unpack_from('<HH', data, 42)
+    if flags >> 24 != 5:
+        raise ValueError('BusyBox must use ARM EABI5')
+    if phsize != 32 or count < 1 or phoff < 52 or phoff + count * phsize > len(data):
+        raise ValueError('invalid ELF program headers')
+    types = [struct.unpack_from('<I', data, phoff + i * phsize)[0] for i in range(count)]
+    if 1 not in types or 3 in types or 2 in types:
+        raise ValueError('BusyBox must be static, with no interpreter/dynamic linker')
+    for i in range(count):
+        kind, offset, _, _, size, memory_size, _, _ = struct.unpack_from(
+            '<8I', data, phoff + i * phsize)
+        if kind == 1 and (offset + size > len(data) or size > memory_size):
+            raise ValueError('invalid ELF load segment bounds')
+
+
+def validate_config(data):
+    if data[:2] == b'\x1f\x8b':
+        data = gzip.decompress(data)
+    entries = dict(line.split('=', 1) for line in data.decode().splitlines()
+                   if line.startswith('CONFIG_') and '=' in line)
+    missing = [key for key in REQUIRED_CONFIG if entries.get('CONFIG_' + key) != 'y']
+    if missing:
+        raise ValueError('kernel lacks built-in requirements: ' + ', '.join(missing))
+    if entries.get('CONFIG_ARCH_MTK_PROJECT') != '"muse6762_dh30x_r"':
+        raise ValueError('kernel config is not the K51 muse6762_dh30x_r project')
+    if entries.get('CONFIG_ARM64') == 'y':
+        raise ValueError('this probe is for the stock ARMv7 kernel only')
+    return data
+
+
+def archive(entries):
+    """Root-owned newc, fixed times/order, no host mknod or absolute paths."""
+    out = bytearray()
+    for ino, (name, mode, data, rmajor, rminor) in enumerate(
+            entries + [('TRAILER!!!', 0, b'', 0, 0)], 1):
+        raw_name = name.encode() + b'\0'
+        fields = (ino, mode, 0, 0, 2 if stat.S_ISDIR(mode) else 1, 0, len(data),
+                  0, 0, rmajor, rminor, len(raw_name), 0)
+        out += b'070701' + ''.join(f'{value:08x}' for value in fields).encode()
+        out += raw_name
+        out += b'\0' * (-len(out) % 4)
+        out += data
+        out += b'\0' * (-len(out) % 4)
+    out += b'\0' * (-len(out) % 512)
+    return bytes(out)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--busybox', required=True, type=Path)
+    p.add_argument('--busybox-sha256', required=True)
+    p.add_argument('--kernel-config', required=True, type=Path)
+    p.add_argument('--runner', type=Path, help='qemu-arm-static on non-ARM hosts')
+    p.add_argument('--out', required=True, type=Path)
+    args = p.parse_args()
+    busybox = args.busybox.resolve(strict=True)
+    payload = busybox.read_bytes()
+    if digest(payload) != args.busybox_sha256.lower():
+        raise ValueError('BusyBox SHA256 mismatch')
+    validate_elf(payload)
+    config = validate_config(args.kernel_config.read_bytes())
+    command = ([str(args.runner.resolve(strict=True))] if args.runner else []) + [str(busybox)]
+    result = subprocess.run(command + ['--list'], check=True, capture_output=True,
+                            text=True, timeout=15)
+    missing = set(APPLETS) - set(result.stdout.splitlines())
+    if missing:
+        raise ValueError('BusyBox lacks applets: ' + ', '.join(sorted(missing)))
+    sources = {
+        'init': ROOT / 'device/k51/initramfs/init',
+        'lib/k51/storage-guard.sh': ROOT / 'device/k51/initramfs/storage-guard.sh',
+    }
+    for source in sources.values():
+        subprocess.run(command + ['sh', '-n', str(source)], check=True, timeout=15)
+    entries = [(name, stat.S_IFDIR | 0o755, b'', 0, 0)
+               for name in ('bin', 'dev', 'proc', 'sys', 'run', 'config', 'lib', 'lib/k51')]
+    entries += [('bin/busybox', stat.S_IFREG | 0o755, payload, 0, 0),
+                ('bin/sh', stat.S_IFLNK | 0o777, b'busybox', 0, 0),
+                ('dev/console', stat.S_IFCHR | 0o600, b'', 5, 1),
+                ('dev/null', stat.S_IFCHR | 0o666, b'', 1, 3),
+                ('dev/kmsg', stat.S_IFCHR | 0o600, b'', 1, 11)]
+    hashes = {}
+    for name, source in sources.items():
+        data = source.read_bytes()
+        entries.append((name, stat.S_IFREG | (0o755 if name == 'init' else 0o644), data, 0, 0))
+        hashes[name] = digest(data)
+    # GzipFile fixes the OS byte as well as mtime; gzip.compress(mtime=0)
+    # delegates that byte to zlib on Python 3.11/3.12.
+    buffer = io.BytesIO()
+    with gzip.GzipFile(filename='', mode='wb', fileobj=buffer,
+                       compresslevel=9, mtime=0) as stream:
+        stream.write(archive(entries))
+    compressed = buffer.getvalue()
+    # The output must be new; never replace a previous experiment.
+    args.out.mkdir(mode=0o700, parents=False, exist_ok=False)
+    output = args.out / 'initramfs.cpio.gz'
+    output.write_bytes(compressed)
+    metadata = {
+        'format': 1, 'device': 'k51', 'architecture': 'armv7',
+        'status': 'offline-built; NOT boot-tested; NOT an Omamobile rootfs',
+        'busybox_sha256': digest(payload), 'kernel_config_sha256': digest(config),
+        'sources': hashes, 'initramfs_sha256': digest(compressed),
+        'persistent_storage_mounts': False, 'boot_image_created': False,
+    }
+    (args.out / 'manifest.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    (args.out / 'SHA256SUMS').write_text(f'{digest(compressed)}  initramfs.cpio.gz\n')
+    print(f'Built {output}; temporary boot and recovery are NOT validated')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, EOFError, zlib.error, subprocess.SubprocessError) as exc:
+        sys.exit(f'build-initramfs: {exc}')

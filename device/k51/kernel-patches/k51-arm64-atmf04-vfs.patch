@@ -1,0 +1,67 @@
+diff --git i/drivers/input/misc/atmf04_12qfn.c w/drivers/input/misc/atmf04_12qfn.c
+index e972528fe..b3fe851c3 100644
+--- i/drivers/input/misc/atmf04_12qfn.c
++++ w/drivers/input/misc/atmf04_12qfn.c
+@@ -11,7 +11,7 @@
+ #include <linux/async.h>
+ #include <linux/in.h>
+ 
+-#include <linux/syscalls.h>
++#include <linux/fs.h>
+ #include <linux/uaccess.h>
+ #include <linux/sort.h>
+ 
+@@ -1017,36 +1017,27 @@ static bool valid_multiple_input_pins(struct atmf04_data *data)
+ 
+ static int write_calibration_data(struct atmf04_data *data, char *filename)
+ {
+-	int fd = 0;
+-
+-	char file_result[5] = {0,}; // debugging calibration paused
+-	mm_segment_t old_fs = get_fs();
++	struct file *file;
++	loff_t pos = 0;
++	ssize_t written;
++	char file_result[5] = {0,};
+ 
+ 	PINFO("entered");
+-	set_fs(KERNEL_DS);
+-	fd = sys_open(filename, O_WRONLY|O_CREAT, 0644);
+-
+-	if (fd >= 0) {
+-#if 1 // debugging calibration paused
+-		if (cal_result) {
+-			strncpy(file_result, CAP_CAL_RESULT_PASS, strlen(CAP_CAL_RESULT_PASS));
+-			sys_write(fd, file_result, sizeof(file_result));
+-		} else {
+-			strncpy(file_result, CAP_CAL_RESULT_FAIL, strlen(CAP_CAL_RESULT_FAIL));
+-			sys_write(fd, file_result, sizeof(file_result));
+-		}
+-		PINFO("write [%s] to %s, cal_result %d", file_result, filename, cal_result);
+-		sys_close(fd);
+-		set_fs(old_fs);
+-#else
+-		sys_write(fd,0,sizeof(int));
+-		sys_close(fd);
+-#endif
+-	} else {
+-		PERR("%s open failed [%d]......", filename, fd);
++	file = filp_open(filename, O_WRONLY | O_CREAT, 0644);
++	if (IS_ERR(file)) {
++		PERR("%s open failed [%ld]", filename, PTR_ERR(file));
++		return PTR_ERR(file);
+ 	}
+ 
+-	//PINFO("sys open to save cal.dat");
++	strlcpy(file_result, cal_result ? CAP_CAL_RESULT_PASS :
++		CAP_CAL_RESULT_FAIL, sizeof(file_result));
++	written = kernel_write(file, file_result, sizeof(file_result), &pos);
++	filp_close(file, NULL);
++	if (written != sizeof(file_result)) {
++		PERR("%s write failed [%zd]", filename, written);
++		return written < 0 ? written : -EIO;
++	}
++	PINFO("write [%s] to %s, cal_result %d", file_result, filename, cal_result);
+ 
+ 	return 0;
+ }

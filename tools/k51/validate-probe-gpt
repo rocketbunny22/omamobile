@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Offline review of ONE captured K51 GPT divergence for a bounded RAM probe.
+
+This is not a generic GPT validator, installer, writer or repair tool. It pins
+the 2026-11-27 r4 capture and accepts only its exact OP_a/OP_b/userdata extent
+differences. Only boot_b and the para boot-control sector are address-safe
+under both copies. Firmware behavior, physical identity, freshness, unsigned
+boot acceptance and a live write transaction remain separate review gates.
+The generic strict GPT validator and all live CLI refusals remain unchanged.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+GPT_HELPER_SHA256 = "aa0ace1e50b2b8a1a84b5f06753b0c3cc54e53065a2411b3005d046413cd19e9"
+REVIEWED_RAW_MANIFEST_SHA256 = "77ab81ce132f2cf85d4123f3dea25effed71881895121bf3587df35b468965c9"
+REVIEWED_PLANNING_MANIFEST_SHA256 = "abc11fc946233e187676069d173608c4866cbaac8d5144055c497094eff3c0ac"
+USER_BYTES = 31268536320
+REVIEWED_REGIONS = {
+    "gpt-primary": {"offset": 0, "bytes": 17408,
+                    "sha256": "5cc2efdb4771fe3850be3d107cc0738d82a516166edcde4782ac27498645ee36"},
+    "gpt-backup-header": {"offset": 31268535808, "bytes": 512,
+                          "sha256": "7cea513eaeb77c1adb3e127e894cb7ca838888484b8f0cb1099058f370586f27"},
+    "gpt-backup-entries": {"offset": 31260147712, "bytes": 16384,
+                           "sha256": "f0f28dd52456608edca2684cc0f1d6ad8f0d860986eef30a2cd446f0d4b11f0f"},
+}
+REQUIRED_NAMES = frozenset("""
+boot_a boot_b dtbo_a dtbo_b vbmeta_a vbmeta_b vbmeta_system_a vbmeta_system_b
+vbmeta_vendor_a vbmeta_vendor_b lk_a lk_b laf_a laf_b seccfg nvram nvdata nvcfg
+proinfo protect1 protect2 persist persist_lg p_persist_lg ftm metadata para
+boot_para tee_a tee_b spmfw_a spmfw_b scp_a scp_b sspm_a sspm_b md1img_a md1img_b
+""".split())
+# index, primary first/last LBA, backup first/last LBA: no other change is allowed.
+REVIEWED_DIFFERENCES = {
+    "OP_a": (61, (19185664, 20758527), (19185664, 23379967)),
+    "OP_b": (62, (20758528, 22331391), (23379968, 23396351)),
+    "userdata": (63, (22331392, 61050879), (23396352, 61050879)),
+}
+DIFFERING_BYTES = (7850, 7970, 7977, 7978, 8097, 8098)
+
+
+class Refused(ValueError):
+    pass
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_regular(path, maximum):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+            raise Refused("input is not a bounded regular file")
+        data = stream.read(maximum + 1)
+    if len(data) > maximum:
+        raise Refused("input grew beyond its limit")
+    return data
+
+
+def unique_json(data):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise Refused("duplicate manifest field")
+            result[key] = value
+        return result
+    value = json.loads(data, object_pairs_hook=unique)
+    if type(value) is not dict:
+        raise Refused("manifest must be an object")
+    return value
+
+
+def _validate_tables(primary, backup_header, backup_entries, planning):
+    """Semantic check; public entry point also requires exact capture hashes."""
+    helper_path = ROOT / "tools/k51/execute-stock-probe"
+    helper_source = read_regular(helper_path, 65536)
+    if sha(helper_source) != GPT_HELPER_SHA256:
+        raise Refused("strict GPT helper changed; independent review is required")
+    helper = {"__file__": str(helper_path), "__name__": "k51_probe_gpt_offline_validator"}
+    exec(compile(helper_source, str(helper_path), "exec"), helper)
+    if len(primary) != 17408 or len(backup_header) != 512 or len(backup_entries) != 16384:
+        raise Refused("unexpected GPT region length")
+    ph, pt, bh, bt = primary[512:1024], primary[1024:], backup_header, backup_entries
+    layout = helper["gpt_read_layout"](ph, bh, USER_BYTES)
+    if layout != {"primary": {"offset": 1024, "bytes": 16384},
+                  "backup": {"offset": 31260147712, "bytes": 16384},
+                  "headers_agree": True, "entry_crc_equal": False}:
+        raise Refused("headers do not describe the reviewed stock divergence")
+    # Independent table CRC, GUID, name, bounds, overlap and target checks.
+    primary_parts = helper["parse_primary_gpt"](ph, pt, USER_BYTES)
+    backup_parts = helper["_gpt_entries"](bt, helper["_gpt_header"](bh, USER_BYTES, "backup"))
+    if len(primary_parts) != 65 or primary_parts.keys() != backup_parts.keys():
+        raise Refused("partition inventory differs from reviewed 65-entry layout")
+    if (planning.get("schema") != 1 or planning.get("device") != "k51"
+            or planning.get("gpt_mirror_verified") is not False
+            or type(planning.get("partitions")) is not dict
+            or set(planning["partitions"]) != REQUIRED_NAMES):
+        raise Refused("planning manifest must describe all 38 captured partitions")
+    changed = tuple(i for i, (a, b) in enumerate(zip(pt, bt)) if a != b)
+    if changed != DIFFERING_BYTES:
+        raise Refused("GPT difference is broader than the reviewed six bytes")
+    records = {}
+    for index in range(128):
+        a, b = pt[index * 128:(index + 1) * 128], bt[index * 128:(index + 1) * 128]
+        if not any(a[:16]):
+            if a != b:
+                raise Refused("unused GPT entry changed")
+            continue
+        name = a[56:128].decode("utf-16-le").rstrip("\0")
+        records[name] = (a, b)
+        if name in REVIEWED_DIFFERENCES:
+            expected_index, primary_extent, backup_extent = REVIEWED_DIFFERENCES[name]
+            if (index != expected_index or struct.unpack_from("<QQ", a, 32) != primary_extent
+                    or struct.unpack_from("<QQ", b, 32) != backup_extent
+                    or a[:32] != b[:32] or a[48:] != b[48:]):
+                raise Refused("OP/userdata entry differs beyond its reviewed extents")
+        elif a != b:
+            raise Refused("unreviewed GPT entry differs between mirrors")
+    if not REVIEWED_DIFFERENCES.keys() <= records.keys():
+        raise Refused("missing reviewed divergent entries")
+    for name in REQUIRED_NAMES:
+        entry = planning["partitions"][name]
+        if (type(entry) is not dict or type(entry.get("offset")) is not int
+                or type(entry.get("bytes")) is not int
+                or primary_parts.get(name) != (entry["offset"], entry["bytes"])
+                or backup_parts.get(name) != primary_parts.get(name)
+                or records[name][0] != records[name][1]):
+            raise Refused("a planned partition is moved, missing, changed or divergent")
+    return {name: primary_parts[name] for name in ("boot_b", "para")}
+
+
+def validate_probe_gpt(capture_dir, *, raw_manifest_sha256, planning_manifest_sha256):
+    """Validate BOTH private capture passes; return scope, never authorization.
+
+    The caller must join backup_manifest_sha256 and hardware_snapshot_sha256
+    with its separately validated plan/device evidence. These files describe
+    captured state; they do not establish a presently connected phone's state.
+    """
+    if (raw_manifest_sha256 != REVIEWED_RAW_MANIFEST_SHA256
+            or planning_manifest_sha256 != REVIEWED_PLANNING_MANIFEST_SHA256):
+        raise Refused("only the independently reviewed r4 manifests are accepted")
+    capture_dir = Path(capture_dir)
+    raw_bytes = read_regular(capture_dir / "raw-gpt-manifest.json", 65536)
+    planning_bytes = read_regular(capture_dir / "planning-manifest.json", 65536)
+    if sha(raw_bytes) != raw_manifest_sha256 or sha(planning_bytes) != planning_manifest_sha256:
+        raise Refused("capture or planning manifest hash mismatch")
+    raw, planning = unique_json(raw_bytes), unique_json(planning_bytes)
+    if raw != REVIEWED_REGIONS:
+        raise Refused("raw capture region offsets, sizes or hashes differ")
+    captures = {}
+    for name, entry in REVIEWED_REGIONS.items():
+        for pass_name in ("first", "second"):
+            data = read_regular(capture_dir / pass_name / (name + ".bin"), entry["bytes"])
+            if len(data) != entry["bytes"] or sha(data) != entry["sha256"]:
+                raise Refused("raw GPT region differs from the reviewed capture")
+            if pass_name == "first":
+                captures[name] = data
+            elif data != captures[name]:
+                raise Refused("independent GPT captures disagree")
+    targets = _validate_tables(captures["gpt-primary"], captures["gpt-backup-header"],
+                               captures["gpt-backup-entries"], planning)
+    return {
+        "schema": 1, "device": "k51", "status": "reviewed_stock_divergence",
+        "scope": "stock-kernel RAM diagnostic only", "storage": "emmc", "parttype": "user",
+        "sector_size": 512, "user_bytes": USER_BYTES,
+        "backup_manifest_sha256": planning_manifest_sha256,
+        "raw_gpt_manifest_sha256": raw_manifest_sha256,
+        "hardware_snapshot_sha256": planning["hardware_snapshot_sha256"],
+        "identity_snapshot_sha256": planning["identity_snapshot_sha256"],
+        "validator_sha256": sha(Path(__file__).read_bytes()), "strict_helper_sha256": GPT_HELPER_SHA256,
+        "regions": raw, "independent_captures_match": True,
+        "all_38_planned_entries_identical": True, "gpt_mirror_verified": False,
+        "gpt_repair_allowed": False, "userdata_writes_allowed": False,
+        "physical_device_verified": False, "live_execution_authorized": False,
+        "allowed_write_ranges": [
+            {"partition": "boot_b", "offset": targets["boot_b"][0], "bytes": 33554432},
+            {"partition": "para", "offset": targets["para"][0] + 0x800, "bytes": 512}],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture-dir", type=Path, required=True)
+    parser.add_argument("--raw-manifest-sha256", required=True)
+    parser.add_argument("--planning-manifest-sha256", required=True)
+    args = parser.parse_args()
+    print(json.dumps(validate_probe_gpt(args.capture_dir,
+                                       raw_manifest_sha256=args.raw_manifest_sha256,
+                                       planning_manifest_sha256=args.planning_manifest_sha256), indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, UnicodeError, struct.error) as error:
+        sys.exit(f"validate-probe-gpt: {error}")

@@ -1,0 +1,103 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Experimental ARMv7 diagnostic PID 1. Not a root filesystem installer.
+# No block mounts, shell login, radio firmware, display writes or auto-reboot.
+export PATH=/bin
+umask 077
+
+hold() {
+    echo "K51 probe stopped: $*" > /dev/kmsg
+    # PID 1 must stay alive. Recovery buttons and watchdog still need an
+    # attended validation before this initramfs may be used on a phone.
+    while :; do /bin/busybox sleep 60; done
+}
+
+[ "$$" = 1 ] || { echo 'This program is only for initramfs PID 1' >&2; exit 1; }
+/bin/busybox --install -s /bin || hold 'installing applets'
+mount -t proc -o nosuid,nodev,noexec proc /proc || hold proc
+mount -t sysfs -o nosuid,nodev,noexec sysfs /sys || hold sysfs
+mount -t tmpfs -o mode=0755,nosuid tmpfs /dev || hold dev
+mknod /dev/null c 1 3 || hold null
+mknod /dev/console c 5 1 || hold console
+mknod /dev/kmsg c 1 11 || hold kmsg
+mount -t tmpfs -o mode=0700,nosuid tmpfs /run || hold run
+
+# MT6765 alone is shared by many boards. Require the K51 hardware identity
+# supplied by its stock boot arguments, without logging the whole cmdline.
+read -r cmdline < /proc/cmdline || hold cmdline
+case " $cmdline " in *' androidboot.hardware=mdh30xlm '*) ;; *) hold 'not mdh30xlm' ;; esac
+compatible=$(tr '\000' '\n' < /proc/device-tree/compatible) || hold compatible
+case "$compatible" in mediatek,MT6765) ;; *) hold 'not stock MT6765 device tree' ;; esac
+unset cmdline compatible
+
+. /lib/k51/storage-guard.sh
+k51_storage_guard /sys/class/block /run/storage-guard || hold 'initial storage guard'
+(
+    while :; do
+        if ! k51_storage_guard /sys/class/block /run/storage-guard; then
+            touch /run/storage-failed
+            exit 1
+        fi
+        sleep 1
+    done
+) &
+guard_pid=$!
+
+# Existing kernel has no devtmpfs. Do not run mdev or expose block nodes.
+# ACM reports diagnostics only; there is deliberately no interactive shell.
+mount -t configfs -o nosuid,nodev,noexec configfs /config || hold configfs
+g=/config/usb_gadget/k51
+mkdir -p "$g" || hold gadget
+echo 0x1d6b > "$g/idVendor" || hold vendor
+echo 0x0104 > "$g/idProduct" || hold product
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" || hold strings
+echo 'Omamobile K51 diagnostic' > "$g/strings/0x409/product" || hold product-string
+echo 'Omamobile development' > "$g/strings/0x409/manufacturer" || hold manufacturer
+echo 'k51-ram-probe' > "$g/strings/0x409/serialnumber" || hold serial-string
+echo 'Read-only diagnostics' > "$g/configs/c.1/strings/0x409/configuration" || hold configuration
+echo 100 > "$g/configs/c.1/MaxPower" || hold power
+mkdir -p "$g/functions/acm.usb0" || hold acm
+ln -s "$g/functions/acm.usb0" "$g/configs/c.1/acm.usb0" || hold acm-link
+set -- /sys/class/udc/*
+[ "$#" = 1 ] && [ -e "$1" ] || hold 'expected one USB device controller'
+udc=${1##*/}
+[ "$udc" = musb-hdrc ] || hold 'unverified USB controller'
+echo "$udc" > "$g/UDC" || hold bind
+
+n=0
+while [ ! -r /sys/class/tty/ttyGS0/dev ]; do
+    n=$((n + 1))
+    [ "$n" -le 15 ] || hold 'ACM device absent'
+    sleep 1
+done
+read -r tty_numbers < /sys/class/tty/ttyGS0/dev || hold tty
+case "$tty_numbers" in *[!0-9:]*|:*|*:|*:*:*) hold 'invalid tty numbers' ;; esac
+case "$tty_numbers" in *:*) ;; *) hold 'invalid tty numbers' ;; esac
+mknod /dev/ttyGS0 c "${tty_numbers%:*}" "${tty_numbers#*:}" || hold tty-node
+
+# Opening ACM can block until the host connects. Keep the guard supervised
+# in PID 1 rather than blocking it behind a missing serial reader.
+(
+    while :; do
+        echo 'K51 ARMv7 RAM probe; no persistent filesystem mounted'
+        uname -m
+        uname -r
+        for path in /sys/class/block/*/ro /sys/class/graphics/fb*/name \
+                    /sys/class/graphics/fb*/virtual_size /sys/class/input/input*/name; do
+            [ -r "$path" ] || continue
+            printf '%s: ' "$path"
+            cat "$path"
+        done
+        echo 'No shell is provided. Hardware boot validation is still pending.'
+        sleep 10
+    done
+) > /dev/ttyGS0 2>&1 &
+report_pid=$!
+while :; do
+    if [ -e /run/storage-failed ] || ! kill -0 "$guard_pid" 2>/dev/null; then
+        kill "$report_pid" 2>/dev/null
+        echo '' > "$g/UDC"
+        hold 'storage guard stopped; USB disconnected'
+    fi
+    sleep 1
+done

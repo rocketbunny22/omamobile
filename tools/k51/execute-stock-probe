@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""INCOMPLETE: offline transaction model only; live execution always refused.
+
+No MTK import, device discovery, subprocess, reset, or CLI write path exists.
+The injected adapter below is for mock tests. Production work still needs
+hash-pinned plan/source revalidation, private MEID capture binding, actual fresh
+GPT reads, a private DA session and transport-level write guards against
+the inspected MTK revision f591dcffa90684ea6e6973c373dd06a8a0a5c640.
+Do not connect this model to hardware until those pieces receive review.
+"""
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import runpy
+import struct
+import sys
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+GEOMETRY = {"boot_b": (780140544, 33554432),
+            "para": (12582912, 524288), "seccfg": (243269632, 8388608)}
+CONTROL_OFFSET = 0x800
+LIVE_READY = False
+SECTOR_SIZE = 512
+EMMC_USER_BYTES = 31268536320
+GPT_COUNT = 128
+GPT_ENTRY_SIZE = 128
+GPT_TABLE_BYTES = GPT_COUNT * GPT_ENTRY_SIZE
+GPT_GEOMETRY = dict(GEOMETRY, boot_a=(545259520, 33554432))
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _gpt_header(raw, total_bytes, role):
+    """Validate one header for bounded acquisition; never authorize a write."""
+    if type(total_bytes) is not int or total_bytes != EMMC_USER_BYTES:
+        raise Refused("unexpected physical eMMC user-area size")
+    if type(raw) is not bytes or len(raw) != SECTOR_SIZE or role not in ("primary", "backup"):
+        raise Refused("incomplete GPT header or unsupported role")
+    last_lba = total_bytes // SECTOR_SIZE - 1
+    values = struct.unpack_from("<8sIIIIQQQQ16sQIII", raw)
+    magic, revision, size, checksum, reserved = values[:5]
+    if (magic != b"EFI PART" or revision != 0x10000 or size != 92
+            or reserved or any(raw[92:])):
+        raise Refused("unsupported GPT header or nonzero reserved bytes")
+    checked = bytearray(raw[:size])
+    checked[16:20] = bytes(4)
+    if zlib.crc32(checked) != checksum:
+        raise Refused("GPT header CRC mismatch")
+    here, other, first, last, guid, entries, count, entry_size, entries_crc = values[5:]
+    current, alternate = (1, last_lba) if role == "primary" else (last_lba, 1)
+    if (here != current or other != alternate or count != GPT_COUNT
+            or entry_size != GPT_ENTRY_SIZE):
+        raise Refused("GPT header location or entry geometry mismatch")
+    if not 34 <= first <= last < last_lba - 32:
+        raise Refused("GPT usable range overlaps metadata")
+    if ((role == "primary" and entries != 2)
+            or (role == "backup" and not last < entries <= last_lba - 32)):
+        raise Refused("GPT table overlaps usable space or exceeds physical storage")
+    # Actual K51 r3 captures have an all-zero disk GUID. It is never an identity
+    # credential. Permit it only for the observed firmware geometry, while
+    # still requiring distinct nonzero partition GUIDs in the table below.
+    observed_table = 2 if role == "primary" else 61054976
+    if not any(guid) and (first, last, entries) != (16384, 61054975, observed_table):
+        raise Refused("zero disk GUID outside the captured K51 layout")
+    return {"first": first, "last": last, "guid": guid,
+            "table_lba": entries, "entry_crc": entries_crc}
+
+
+def gpt_read_layout(primary_header, backup_header, total_bytes):
+    """Return bounded table read extents from independently valid headers.
+
+    Read-only acquisition may continue when mirrors disagree. A result from
+    this function is NOT an execution preflight or a validated GPT pair.
+    """
+    ph = _gpt_header(primary_header, total_bytes, "primary")
+    bh = _gpt_header(backup_header, total_bytes, "backup")
+    return {"primary": {"offset": ph["table_lba"] * SECTOR_SIZE, "bytes": GPT_TABLE_BYTES},
+            "backup": {"offset": bh["table_lba"] * SECTOR_SIZE, "bytes": GPT_TABLE_BYTES},
+            "headers_agree": all(ph[key] == bh[key] for key in ("first", "last", "guid")),
+            "entry_crc_equal": ph["entry_crc"] == bh["entry_crc"]}
+
+
+def _gpt_entries(table, header):
+    if type(table) is not bytes or len(table) != GPT_TABLE_BYTES:
+        raise Refused("incomplete GPT entry array")
+    if zlib.crc32(table) != header["entry_crc"]:
+        raise Refused("GPT entry CRC mismatch")
+    first_usable, last_usable = header["first"], header["last"]
+    partitions, unique_guids, extents = {}, set(), []
+    for offset in range(0, GPT_TABLE_BYTES, GPT_ENTRY_SIZE):
+        entry = table[offset:offset + GPT_ENTRY_SIZE]
+        if not any(entry[:16]):
+            if any(entry):
+                raise Refused("nonzero data in unused GPT entry")
+            continue
+        guid = entry[16:32]
+        if not any(guid) or guid in unique_guids:
+            raise Refused("zero or duplicate partition GUID")
+        unique_guids.add(guid)
+        first, last = struct.unpack_from("<QQ", entry, 32)
+        if not first_usable <= first <= last <= last_usable:
+            raise Refused("GPT partition outside usable range")
+        try:
+            text = entry[56:128].decode("utf-16-le", errors="strict")
+        except UnicodeError as error:
+            raise Refused("invalid GPT partition name encoding") from error
+        name, _, padding = text.partition("\0")
+        if (not name or any(c != "\0" for c in padding)
+                or any(not ("a" <= c <= "z" or "A" <= c <= "Z"
+                            or "0" <= c <= "9" or c == "_") for c in name)
+                or name in partitions):
+            raise Refused("unsafe or duplicate GPT partition name")
+        partitions[name] = (first * SECTOR_SIZE, (last - first + 1) * SECTOR_SIZE)
+        extents.append((first, last))
+    extents.sort()
+    if any(a[1] >= b[0] for a, b in zip(extents, extents[1:])):
+        raise Refused("overlapping GPT partitions")
+    if any(partitions.get(name) != geometry for name, geometry in GPT_GEOMETRY.items()):
+        raise Refused("K51 protected partition geometry mismatch")
+    return partitions
+
+
+def parse_primary_gpt(primary_header, primary_entries, total_bytes):
+    """Read-only partition geometry; does not claim a matching backup GPT."""
+    return _gpt_entries(primary_entries, _gpt_header(primary_header, total_bytes, "primary"))
+
+
+def parse_gpt_parts(primary_header, primary_entries, backup_header, backup_entries, total_bytes):
+    """Strict pair validation with separately acquired headers and tables.
+
+    CRCs detect corruption, not authenticity. The caller must additionally pin
+    each region's hash and physical read offset to reviewed capture evidence.
+    """
+    ph = _gpt_header(primary_header, total_bytes, "primary")
+    bh = _gpt_header(backup_header, total_bytes, "backup")
+    primary = _gpt_entries(primary_entries, ph)
+    _gpt_entries(backup_entries, bh)
+    if any(ph[key] != bh[key] for key in ("first", "last", "guid")):
+        raise Refused("primary and backup GPT headers disagree")
+    if ph["entry_crc"] != bh["entry_crc"] or primary_entries != backup_entries:
+        raise Refused("primary/backup GPT table mismatch; execution refused")
+    return primary
+
+
+def parse_gpt(primary_blob, backup_blob, total_bytes):
+    """Legacy contiguous-capture wrapper; refuse nonadjacent backup tables.
+
+    Inputs are LBA 0..33 and the final 33 sectors. The actual K51 r3 backup
+    table is NOT in the final 33 sectors: use the explicit-parts APIs above.
+    """
+    if (type(primary_blob) is not bytes or len(primary_blob) != 34 * SECTOR_SIZE
+            or type(backup_blob) is not bytes or len(backup_blob) != 33 * SECTOR_SIZE):
+        raise Refused("incomplete or unexpected GPT capture extent")
+    layout = gpt_read_layout(primary_blob[512:1024], backup_blob[-512:], total_bytes)
+    if layout["backup"]["offset"] != total_bytes - 33 * SECTOR_SIZE:
+        raise Refused("backup table is outside contiguous capture; acquire its declared extent")
+    return parse_gpt_parts(primary_blob[512:1024], primary_blob[1024:],
+                           backup_blob[-512:], backup_blob[:-512], total_bytes)
+
+
+def validate_gpt_evidence(primary, backup, evidence_bytes, expected_sha256):
+    """Require a separately reviewed, hash-pinned complete capture manifest.
+
+    Schema: exact fields schema/storage/parttype/sector_size/user_bytes,
+    primary_sha256, backup_sha256, partitions (name -> [offset, bytes]).
+    Captures and identities stay private; this function returns geometry only.
+    This manifest is not the slot plan and does not authorize a device write.
+    """
+    if (type(evidence_bytes) is not bytes or len(evidence_bytes) > 65536
+            or type(expected_sha256) is not str or len(expected_sha256) != 64
+            or any(c not in "0123456789abcdef" for c in expected_sha256)
+            or not hmac.compare_digest(sha(evidence_bytes), expected_sha256)):
+        raise Refused("GPT capture manifest hash mismatch")
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise Refused("duplicate GPT evidence field")
+            result[key] = value
+        return result
+
+    try:
+        evidence = json.loads(evidence_bytes, object_pairs_hook=unique)
+    except (UnicodeError, ValueError) as error:
+        raise Refused("invalid GPT capture manifest") from error
+    fields = {"schema", "storage", "parttype", "sector_size", "user_bytes",
+              "primary_sha256", "backup_sha256", "partitions"}
+    if (type(evidence) is not dict or set(evidence) != fields
+            or type(evidence["schema"]) is not int or evidence["schema"] != 1
+            or evidence["storage"] != "emmc" or evidence["parttype"] != "user"
+            or type(evidence["sector_size"]) is not int or evidence["sector_size"] != SECTOR_SIZE
+            or type(evidence["user_bytes"]) is not int or evidence["user_bytes"] != EMMC_USER_BYTES):
+        raise Refused("unsupported GPT capture evidence")
+    if type(primary) is not bytes or type(backup) is not bytes:
+        raise Refused("invalid GPT capture type")
+    if evidence["primary_sha256"] != sha(primary) or evidence["backup_sha256"] != sha(backup):
+        raise Refused("GPT captures differ from pinned evidence")
+    partitions = parse_gpt(primary, backup, evidence["user_bytes"])
+    expected = {name: list(geometry) for name, geometry in partitions.items()}
+    if evidence["partitions"] != expected:
+        raise Refused("GPT partition set differs from capture evidence")
+    # JSON booleans compare equal to 0/1 in Python; do not allow them as offsets.
+    if any(type(value) is not int for values in evidence["partitions"].values() for value in values):
+        raise Refused("non-integer GPT partition extent")
+    return partitions
+
+
+class WriteBoundary:
+    """Exact two-write capability, consumed before calling a mock transport."""
+
+    def __init__(self, boot, sector):
+        if (type(boot) is not bytes or len(boot) != GEOMETRY["boot_b"][1]
+                or type(sector) is not bytes or len(sector) != 512):
+            raise Refused("write capability requires exact immutable image and sector")
+        self.expected = ((GEOMETRY["boot_b"][0], boot),
+                         (GEOMETRY["para"][0] + CONTROL_OFFSET, sector))
+        self.count = 0
+        self.armed = False
+        self.boot_verified = False
+
+    def arm(self):
+        if self.armed or self.count >= 2 or (self.count == 1 and not self.boot_verified):
+            raise Refused("write order or readback gate violation")
+        self.armed = True
+
+    def consume(self, address, data, partition="user"):
+        if not self.armed or self.count >= 2:
+            raise Refused("unapproved or repeated write")
+        self.armed = False
+        expected_address, expected_data = self.expected[self.count]
+        if (type(address) is not int or type(data) is not bytes
+                or partition != "user" or address != expected_address or data != expected_data):
+            raise Refused("write outside exact reviewed boundary")
+        self.count += 1
+
+
+def run_mock_transaction(adapter, before, image, sector, expected_meid,
+                         gpt_evidence, gpt_evidence_sha256):
+    """Exercise ordering against an injected fake, never construct a live DA.
+
+    This does NOT validate a plan or authorize hardware. All before-images must
+    already be trusted. The eventual live loader must independently revalidate
+    every source, backup, artifact, identity and plan hash before this stage.
+    """
+    if (type(adapter.hwcode) is not int or adapter.hwcode != 0x766
+            or not isinstance(adapter.meid, bytes)
+            or not isinstance(expected_meid, bytes) or len(expected_meid) != 16
+            or not hmac.compare_digest(adapter.meid, expected_meid)):
+        raise Refused("physical device binding mismatch")
+    if (adapter.resumed is not False or adapter.storage != "emmc"
+            or type(adapter.page_size) is not int or adapter.page_size != 512
+            or adapter.parttype != "user" or type(adapter.user_bytes) is not int
+            or adapter.user_bytes != EMMC_USER_BYTES):
+        raise Refused("requires a fresh eMMC DA session with 512-byte sectors")
+    primary, backup = adapter.read_gpt()
+    validate_gpt_evidence(primary, backup, gpt_evidence, gpt_evidence_sha256)
+    if set(before) != set(GEOMETRY):
+        raise Refused("missing or unexpected before-image")
+    for name, (_, size) in GEOMETRY.items():
+        if not isinstance(before[name], bytes) or len(before[name]) != size:
+            raise Refused("wrong before-image length")
+    if (type(image) is not bytes or len(image) != GEOMETRY["boot_b"][1]
+            or type(sector) is not bytes or len(sector) != 512):
+        raise Refused("wrong proposed write length")
+    if any(before["para"][:32]):
+        raise Refused("pending bootloader command; no clearing operation is permitted")
+    if struct.unpack_from("<7I", before["seccfg"]) != (
+            0x4d4d4d4d, 4, 0x3c, 3, 0, 0, 0x45454545):
+        raise Refused("expected captured unlocked V4 seccfg")
+    planner = runpy.run_path(str(ROOT / "tools/k51/plan-stock-probe"))
+    _, proposed, _, _ = planner["plan_control"](before["para"])
+    if sector != proposed:
+        raise Refused("slot sector differs from exact one-try proposal")
+
+    def read_exact(name, expected):
+        result = adapter.read(name)
+        if not isinstance(result, bytes) or result != expected:
+            raise Refused("fresh read or readback mismatch; reset is not permitted")
+
+    for name in ("seccfg", "para", "boot_b"):
+        read_exact(name, before[name])
+    boundary = WriteBoundary(image, sector)
+
+    def write(address, value):
+        boundary.arm()
+        boundary.consume(address, value, "user")
+        if adapter.write(address, value, "user") is not True:
+            raise Refused("write failed; activation and reset are not permitted")
+
+    write(GEOMETRY["boot_b"][0], image)
+    read_exact("boot_b", image)
+    boundary.boot_verified = True
+    # Re-read the entire control partition immediately before activation.
+    read_exact("para", before["para"])
+    write(GEOMETRY["para"][0] + CONTROL_OFFSET, sector)
+    expected_para = bytearray(before["para"])
+    expected_para[CONTROL_OFFSET:CONTROL_OFFSET + 512] = sector
+    read_exact("para", bytes(expected_para))
+    return {"status": "mock transaction verified; no live support",
+            "writes": boundary.count, "reset_performed": False,
+            "boot_b_sha256": sha(image), "para_sha256": sha(expected_para)}
+
+
+if __name__ == "__main__":
+    sys.exit("execute-stock-probe: NOT READY; live execution is unconditionally disabled. "
+             "Only offline mock tests exist; no device was accessed.")

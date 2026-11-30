@@ -1,0 +1,22 @@
+--- a/src/core/qmlglobal.cpp
++++ b/src/core/qmlglobal.cpp
+@@ -327,6 +327,8 @@
+ 		process.setStandardErrorFile(QProcess::nullDevice());
+ 	}
+ 
++	// Qt forkfd fallback must not initialize shared state in a detached vfork child.
++	process.setChildProcessModifier([] {});
+ 	process.startDetached();
+ }
+ 
+--- a/src/io/process.cpp
++++ b/src/io/process.cpp
+@@ -254,6 +254,8 @@
+ 	process.setStandardOutputFile(QProcess::nullDevice());
+ 	process.setStandardErrorFile(QProcess::nullDevice());
+ 
++	// Qt forkfd fallback must not initialize shared state in a detached vfork child.
++	process.setChildProcessModifier([] {});
+ 	process.startDetached();
+ }
+ 
