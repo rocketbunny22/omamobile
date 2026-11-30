@@ -34,9 +34,11 @@ timers are canceled before the interactive session. Slot B still has a
 two-trial boot allocation; a permanent successful-boot mark is pending.
 A subsequent RAM session added Squeekboard: the owner confirmed touchscreen
 typing in Settings search, keyboard dismissal and return Home. Normal stop
-reaped the keyboard and shell processes and restored the display. Keyboard
-integration into automatic startup is still pending; some special-key icons
-are missing. Hardware settings, persistent writable state and daily-use phone
+reaped the keyboard and shell processes and restored the display. The installed
+boot image now reconstructs that same keyboard runtime from
+a compressed delta and the unchanged read-only image; automatic GUI and
+keyboard-service startup passed after reboot. Some special-key icons are missing.
+Hardware settings, persistent writable state and daily-use phone
 services remain unfinished. This is not a daily-driver release.
 
 Earlier diagnostic milestones follow.
