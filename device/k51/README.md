@@ -32,8 +32,12 @@ The current development session lasts up to two hours, survives a host-link
 disconnect by design, and keeps preferences in RAM. Its startup recovery
 timers are canceled before the interactive session. Slot B still has a
 two-trial boot allocation; a permanent successful-boot mark is pending.
-The touchscreen keyboard, hardware settings, persistent writable state and
-daily-use phone services remain unfinished. This is not a daily-driver release.
+A subsequent RAM session added Squeekboard: the owner confirmed touchscreen
+typing in Settings search, keyboard dismissal and return Home. Normal stop
+reaped the keyboard and shell processes and restored the display. Keyboard
+integration into automatic startup is still pending; some special-key icons
+are missing. Hardware settings, persistent writable state and daily-use phone
+services remain unfinished. This is not a daily-driver release.
 
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`
