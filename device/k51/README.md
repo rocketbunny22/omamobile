@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 # LG K51 port
 
-**Experimental bring-up: the native Omamobile home screen and app drawer work;
-persistent OS installation and integrated phone services are not ready.**
+**Experimental bring-up: automatic GUI startup, touch navigation and the native
+Settings app work. Persistent user state and integrated phone services are not ready.**
 
 As of November 30, 2026, the API5 vendor kernel
 (`4.19.127-k51-arm64-api5`) and the corrected Quickshell runtime pass a bounded
@@ -13,8 +13,8 @@ app drawer worked by touch. Both tests completed child cleanup, saved-pixel
 restoration, bridge unloading and recovery cancellation. The
 [ARM64 bring-up record](ARM64-PLAN.md) preserves the earlier failures and later
 results; the [Quickshell compatibility patch](userspace-patches/README.md)
-records the detached-process fix. These results do not establish persistent
-boot, calling, networking or integration with the full Arch service stack.
+records the detached-process fix. Those earlier tests did not establish
+calling, networking or integration with the full Arch service stack.
 
 The development runtime now also boots from a verified 2 GiB read-only ext4
 image inside the common userdata extent, with a RAM OverlayFS write layer.
@@ -23,8 +23,17 @@ systemd and real D-Bus services; the owner confirmed the home screen and app
 drawer worked. No runtime upload was needed after boot. Initial startup failed
 because the overlay upper directory made the root mode 0700; correcting its
 mode to 0755 in RAM resolved the D-Bus permission failure. The corresponding
-boot-time fix is built but not yet flashed. Automatic GUI startup, persistent
-writable state and daily-use phone services remain pending.
+boot-time fix is now installed and verified. A subsequent boot automatically
+mounted the runtime and started the graphical session without a host launch.
+The native Settings app opens from the drawer; the owner confirmed its new
+explicit Home button returns to the home screen. Graceful manual stop passed.
+
+The current development session lasts up to two hours, survives a host-link
+disconnect by design, and keeps preferences in RAM. Its startup recovery
+timers are canceled before the interactive session. Slot B still has a
+two-trial boot allocation; a permanent successful-boot mark is pending.
+The touchscreen keyboard, hardware settings, persistent writable state and
+daily-use phone services remain unfinished. This is not a daily-driver release.
 
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`
