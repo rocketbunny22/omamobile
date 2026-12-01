@@ -2,7 +2,8 @@
 # LG K51 port
 
 **Experimental bring-up: automatic GUI startup, touch navigation and the native
-Settings app work. Persistent user state and integrated phone services are not ready.**
+Settings app work. User files and preferences persist across reboot. Integrated
+phone services are not ready.**
 
 As of November 30, 2026, the API5 vendor kernel
 (`4.19.127-k51-arm64-api5`) and the corrected Quickshell runtime pass a bounded
@@ -28,12 +29,15 @@ mounted the runtime and started the graphical session without a host launch.
 The native Settings app opens from the drawer; the owner confirmed its new
 explicit Home button returns to the home screen. Graceful manual stop passed.
 
-The installed development session lasts up to two hours, survives a host-link
-disconnect by design, and keeps preferences in RAM. A newer RAM-only session
-removes the healthy-session deadline while retaining startup and shutdown
-timeouts. Its GUI and keyboard startup, graceful stop, child cleanup, display
-restoration and restart have passed on the phone. That revision is not yet
-in the installed boot image.
+The installed development session now runs until stopped, with bounded startup
+and shutdown recovery. User files and preferences live in a separate 1 GiB ext4
+volume inside userdata. A saved file and the shell's clock-format preference
+survived an orderly shutdown and a real reboot; the original clock format was
+restored after the test. Automatic GUI and keyboard startup also passed.
+Only the bounded data volume is mounted writable; the immutable runtime and
+other physical partitions remain protected. Graceful GUI shutdown drains the
+applications, unmounts the data volume and restores physical read-only state.
+The system overlay and caches still live in RAM.
 
 Startup recovery timers are canceled before the interactive session. Slot B is now marked
 successful with higher priority than stock A; the boot-control sector was read
@@ -49,15 +53,15 @@ reaped the keyboard and shell processes and restored the display. The installed
 boot image now reconstructs that same keyboard runtime from
 a compressed delta and the unchanged read-only image; automatic GUI and
 keyboard-service startup passed after reboot. Some special-key icons are missing.
-Hardware settings, persistent writable state and daily-use phone
-services remain unfinished. This is not a daily-driver release.
+Hardware settings and daily-use phone services remain unfinished. This is not a daily-driver release.
 
 ARM64 Wi-Fi driver candidates now compile against API5 and pass imported
-symbol/version checks. NetworkManager, wpa_supplicant and iw also pass offline
+symbol/version checks. The WMT detection module also registered and unloaded
+cleanly on the phone; its recovery timer was canceled after a fresh diagnostic
+connection. This test did not initialize or power the radio.
+NetworkManager, wpa_supplicant and iw also pass offline
 package and executable checks. These results do not establish working Wi-Fi:
 the K51 firmware initialization path and native hardware tests remain pending.
-A separate writable home image and its mount lifecycle are under development;
-persistent settings have not yet passed a reboot test.
 
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`

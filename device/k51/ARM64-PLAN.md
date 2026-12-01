@@ -10,6 +10,34 @@ cover had disappeared. The owner then confirmed the home screen and opening
 and closing the app drawer by touch during a 60-second repeat.
 The compilation record below predates the hardware validation at the end.
 
+### Installed persistent home and session lifetime, 2026-11-30
+
+A new development boot image installs the unlimited healthy-session lifecycle
+and a separate 1 GiB writable ext4 home volume. The immutable 2 GiB runtime,
+API5 kernel, device tree, Qt runtime and keyboard inventory are unchanged.
+The data image was initialized and fully read back before updating boot B;
+boot readback and unchanged boot-control/GPT checks passed. Automatic startup
+mounted the data volume and started the GUI and keyboard. A test file and a
+real clock-format preference survived clean data unmount and a changed boot
+ID. The temporary clock-format change was then restored.
+
+Two native integration mismatches were corrected before image writes. Guard
+and USB reporter forks can share a clock tick, so process roles are identified
+from the pinned init's descriptor ownership and guardian sleep child, with
+PID/starttime retained for signaling. Also, this kernel has `loop.max_part=7`:
+`LOOP_CTL_GET_FREE` returns a loop index, while loop1 is device 7:8. Both the
+installer and persistent-volume owner now obtain the actual device number from
+sysfs. The corrected setup-only test passed before installation. The storage
+owner checks the bounded loop, volume UUID, mount flags and home directory;
+GUI namespaces receive only the home bind, without block-device handles.
+
+This establishes persistent home state, not a fully installed distribution:
+the system overlay remains in RAM and the generic K51 installer remains
+unsupported. Stock Android still shares userdata and can corrupt these volumes.
+Wi-Fi detection registration and ordinary unload passed separately without
+radio initialization; network connectivity and other phone services remain
+unfinished.
+
 ### Userspace compatibility candidate, 2026-11-29
 
 An isolated `4.19.127-k51-arm64-userspace1` build enables only
