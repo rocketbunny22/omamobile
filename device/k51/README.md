@@ -58,10 +58,15 @@ Hardware settings and daily-use phone services remain unfinished. This is not a 
 ARM64 Wi-Fi driver candidates now compile against API5 and pass imported
 symbol/version checks. The WMT detection module also registered and unloaded
 cleanly on the phone; its recovery timer was canceled after a fresh diagnostic
-connection. This test did not initialize or power the radio.
+connection. A subsequent RAM-only WMT hardware-resource initialization passed
+for the declared MT6765 SoC, followed by its required reboot. The probe module
+was absent afterward, and the GUI, keyboard and persistent state recovered.
+Neither test powered the radio or established connectivity. The tested
+[WMT diagnostic source patch](wifi-patches/README.md) preserves that limited scope.
 NetworkManager, wpa_supplicant and iw also pass offline
 package and executable checks. These results do not establish working Wi-Fi:
-the K51 firmware initialization path and native hardware tests remain pending.
+full firmware loading, calibration integration, radio activation and association
+remain pending.
 
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`

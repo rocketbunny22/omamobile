@@ -34,9 +34,12 @@ GUI namespaces receive only the home bind, without block-device handles.
 This establishes persistent home state, not a fully installed distribution:
 the system overlay remains in RAM and the generic K51 installer remains
 unsupported. Stock Android still shares userdata and can corrupt these volumes.
-Wi-Fi detection registration and ordinary unload passed separately without
-radio initialization; network connectivity and other phone services remain
-unfinished.
+Wi-Fi detection registration and ordinary unload passed separately. A later
+WMT HW_INIT-only probe passed resource initialization for the declared MT6765
+SoC, retained its module until a mandatory reboot, and recovered to the GUI
+with persistent state intact. It did not start common WMT services, transfer
+firmware or power the radio. Network connectivity and other phone services
+remain unfinished.
 
 ### Userspace compatibility candidate, 2026-11-29
 
