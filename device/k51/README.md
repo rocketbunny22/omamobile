@@ -28,9 +28,14 @@ mounted the runtime and started the graphical session without a host launch.
 The native Settings app opens from the drawer; the owner confirmed its new
 explicit Home button returns to the home screen. Graceful manual stop passed.
 
-The current development session lasts up to two hours, survives a host-link
-disconnect by design, and keeps preferences in RAM. Its startup recovery
-timers are canceled before the interactive session. Slot B is now marked
+The installed development session lasts up to two hours, survives a host-link
+disconnect by design, and keeps preferences in RAM. A newer RAM-only session
+removes the healthy-session deadline while retaining startup and shutdown
+timeouts. Its GUI and keyboard startup, graceful stop, child cleanup, display
+restoration and restart have passed on the phone. That revision is not yet
+in the installed boot image.
+
+Startup recovery timers are canceled before the interactive session. Slot B is now marked
 successful with higher priority than stock A; the boot-control sector was read
 back and the Omamobile kernel booted afterward. After an intervening Android
 boot, eight 8 MiB chunks of the runtime had changed. Those chunks were restored,
@@ -46,6 +51,13 @@ a compressed delta and the unchanged read-only image; automatic GUI and
 keyboard-service startup passed after reboot. Some special-key icons are missing.
 Hardware settings, persistent writable state and daily-use phone
 services remain unfinished. This is not a daily-driver release.
+
+ARM64 Wi-Fi driver candidates now compile against API5 and pass imported
+symbol/version checks. NetworkManager, wpa_supplicant and iw also pass offline
+package and executable checks. These results do not establish working Wi-Fi:
+the K51 firmware initialization path and native hardware tests remain pending.
+A separate writable home image and its mount lifecycle are under development;
+persistent settings have not yet passed a reboot test.
 
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`
