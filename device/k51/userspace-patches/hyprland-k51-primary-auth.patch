@@ -1,0 +1,17 @@
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -135,6 +135,14 @@
+         drmVersion* render_version = drmGetVersion(drmFd);
+         if (render_version && render_version->name) {
+             LOG(Log::DEBUG, "DRM dev versionName {}", render_version->name);
++            if (strcmp(render_version->name, "k51-mtkfb") == 0) {
++                // Primary-node PRIME import needs an authenticated DRM file.
++                // Aquamarine reopens with a separate GEM handle table and
++                // authenticates through the admitted master without new caps.
++                free(renderName); // NOLINT(cppcoreguidelines-no-malloc)
++                drmFreeVersion(render_version);
++                return g_pCompositor->m_aqBackend->reopenDRMNode(drmFd, false);
++            }
+             if (strcmp(render_version->name, "evdi") == 0) {
+                 free(renderName); // NOLINT(cppcoreguidelines-no-malloc)
+                 renderName = strdup("/dev/dri/card0");
