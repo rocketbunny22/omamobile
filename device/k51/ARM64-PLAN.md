@@ -17,8 +17,9 @@ through the real app drawer. Its first launch hit SIGXFSZ: Foot preallocates
 a 512 MiB shared-memory pool, exceeding the shell's inherited 32 MiB file
 limit. Setting `[tweak] max-shm-pool-size-mb=0` disables that oversized
 scrolling optimization and uses actual-sized buffers without relaxing the
-global limit. The corrected candidate mapped successfully; touchscreen
-typing, navigation, history persistence and boot installation are pending.
+global limit. The corrected candidate mapped successfully. On 2026-12-01,
+the owner confirmed touchscreen typing and return Home both work in Terminal.
+History persistence and boot installation remain pending.
 An earlier guard rejected a stale helper-size literal before starting the
 supervisor; both metadata and digest gates now match the rebuilt helper.
 
