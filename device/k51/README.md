@@ -17,7 +17,7 @@ results; the [Quickshell compatibility patch](userspace-patches/README.md)
 records the detached-process fix. Those earlier tests did not establish
 calling, networking or integration with the full Arch service stack.
 
-The development runtime now also boots from a verified 2 GiB read-only ext4
+The development runtime first booted from a verified 2 GiB read-only ext4
 image inside the common userdata extent, with a RAM OverlayFS write layer.
 A bounded graphical session from that storage-backed runtime passed, including
 systemd and real D-Bus services; the owner confirmed the home screen and app
@@ -66,9 +66,36 @@ Neither test powered the radio or established connectivity. The tested
 On 2026-12-01, the full common/adaptor/gen4m stack completed firmware loading
 and created `wlan0`. A retained WMT responder then supported association with
 the owner's network, DHCP, DNS and a certificate-validated HTTPS request
-explicitly bound to `wlan0`. The bounded session kept the GUI stopped and
-required a reboot. Application namespace integration, normal session lifetime
-and automatic startup remain pending; this is not yet Wi-Fi in the installed GUI.
+explicitly bound to `wlan0`. The initial bounded session kept the GUI stopped
+and required a reboot. A later RAM session integrated the radio with the GUI's
+private network namespace. DNS and certificate-validated HTTPS passed from
+both the GUI and the running Foot terminal's own root, mount and network
+namespaces, with capabilities dropped. A later check from the same terminal
+process passed again. The healthy radio session no longer required a fixed
+test timeout; failure recovery retained orderly application and data shutdown.
+
+A subsequent native migration moved the verified 2 GiB runtime into Android's
+`super` area and installed a boot image that reconstructs the GUI, Terminal,
+keyboard and Wi-Fi services automatically. After reboot, the owner confirmed
+Home and the app drawer worked. Automatic Wi-Fi association and application
+network configuration completed; DNS and certificate-validated HTTPS passed
+again inside both the GUI and the running Terminal's own namespaces.
+
+A subsequent storage migration reclaimed Android's OP/userdata space while
+preserving partition numbering, the bootloader, modem and calibration data.
+The expanded HOME filesystem is approximately 20 GiB. Allocated data passed
+write/readback verification and a read-only filesystem check on the phone.
+After the matched boot image started, the owner confirmed Home and the app
+drawer worked; the saved Wi-Fi profile was present and automatic association,
+DHCP and application network configuration completed. Certificate-validated
+HTTPS also passed inside the GUI using an explicitly resolved address; ordinary
+DNS lookup was intermittent on the current network and remains under investigation.
+
+Stock Android and the former userdata runtime are no longer usable fallbacks.
+Private pre-migration backups and a dedicated rescue image are retained. The
+generic K51 installer remains disabled; this device-specific migration used
+separately reviewed local tools. A further clean-reboot persistence check and
+browser integration remain pending.
 
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`
