@@ -30,9 +30,15 @@ explicit Home button returns to the home screen. Graceful manual stop passed.
 
 The current development session lasts up to two hours, survives a host-link
 disconnect by design, and keeps preferences in RAM. Its startup recovery
-timers are canceled before the interactive session. Slot B still has a
-two-trial boot allocation; a permanent successful-boot mark is pending.
-A subsequent RAM session added Squeekboard: the owner confirmed touchscreen
+timers are canceled before the interactive session. Slot B is now marked
+successful with higher priority than stock A; the boot-control sector was read
+back and the Omamobile kernel booted afterward. After an intervening Android
+boot, eight 8 MiB chunks of the runtime had changed. Those chunks were restored,
+read-only protection was restored, and a fresh reboot verified the full image
+and started the GUI and keyboard automatically. Stock Android shares userdata
+and may alter the development runtime; its recovery path does not preserve
+that runtime.
+A RAM session also tested Squeekboard: the owner confirmed touchscreen
 typing in Settings search, keyboard dismissal and return Home. Normal stop
 reaped the keyboard and shell processes and restored the display. The installed
 boot image now reconstructs that same keyboard runtime from
