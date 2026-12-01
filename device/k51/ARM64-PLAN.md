@@ -10,6 +10,33 @@ cover had disappeared. The owner then confirmed the home screen and opening
 and closing the app drawer by touch during a 60-second repeat.
 The compilation record below predates the hardware validation at the end.
 
+### Native Wi-Fi connectivity, 2026-12-01
+
+The common/adaptor/gen4m stack now loads the matching LG firmware and creates
+`wlan0`. Two native initialization failures were corrected: the detector's
+SDIO registration needs the OEM ownership handoff before common initialization,
+and the fixed K51 profile must select LG `WMT_SOC.cfg` instead of constructing
+a Motorola model filename. Both changes retain failure propagation and passed
+focused tests and source review. Debug-only module data was removed from
+transfer copies after comparing loaded sections, relocations and symbol CRCs.
+
+The first successful radio request failed a supervisor assertion: this vendor
+driver registers its wiphy before assigning its device parent, leaving the
+PHY in the virtual tree. The network device's `wlan0/device` link identifies
+the correct platform device. The failed original result is preserved alongside
+separate interface/firmware evidence; the succeeding controller checks the
+actual network-device link.
+
+A detached WMT responder retained its control descriptor and reused registered
+metadata for repeated firmware requests. In a bounded, GUI-stopped session,
+the phone associated using the owner's saved profile, obtained a DHCP lease,
+resolved DNS and completed HTTPS with certificate validation and an explicit
+`wlan0` interface binding. A fresh controller health check passed afterward.
+USB networking was not reconfigured. Credentials and network identifiers stay
+in private captures. The session ended by stopping the supplicant and requesting
+its mandatory reboot. GUI networking, indefinite healthy lifetime, DHCP renewal
+and persistent network startup are separate unfinished milestones.
+
 ### Terminal and first playback probe, 2026-11-30
 
 A RAM-only Foot 1.25.0 candidate now maps a native portrait Terminal window

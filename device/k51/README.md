@@ -63,10 +63,12 @@ for the declared MT6765 SoC, followed by its required reboot. The probe module
 was absent afterward, and the GUI, keyboard and persistent state recovered.
 Neither test powered the radio or established connectivity. The tested
 [WMT diagnostic source patch](wifi-patches/README.md) preserves that limited scope.
-NetworkManager, wpa_supplicant and iw also pass offline
-package and executable checks. These results do not establish working Wi-Fi:
-full firmware loading, calibration integration, radio activation and association
-remain pending.
+On 2026-12-01, the full common/adaptor/gen4m stack completed firmware loading
+and created `wlan0`. A retained WMT responder then supported association with
+the owner's network, DHCP, DNS and a certificate-validated HTTPS request
+explicitly bound to `wlan0`. The bounded session kept the GUI stopped and
+required a reboot. Application namespace integration, normal session lifetime
+and automatic startup remain pending; this is not yet Wi-Fi in the installed GUI.
 
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`
