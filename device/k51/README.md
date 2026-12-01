@@ -89,13 +89,21 @@ After the matched boot image started, the owner confirmed Home and the app
 drawer worked; the saved Wi-Fi profile was present and automatic association,
 DHCP and application network configuration completed. Certificate-validated
 HTTPS also passed inside the GUI using an explicitly resolved address; ordinary
-DNS lookup was intermittent on the current network and remains under investigation.
+DNS lookup was initially intermittent on the current network. Later default IPv4
+and dual-stack lookups and normal GUI HTTPS passed without a resolver change.
 
 Stock Android and the former userdata runtime are no longer usable fallbacks.
 Private pre-migration backups and a dedicated rescue image are retained. The
 generic K51 installer remains disabled; this device-specific migration used
-separately reviewed local tools. A further clean-reboot persistence check and
-browser integration remain pending.
+separately reviewed local tools. A synced HOME marker survived a clean reboot.
+
+Firefox ESR is now integrated with a persistent profile and its default engine
+sandboxes enabled. Its first launch exposed omitted ICU language data; adding
+the signed dependency and setting its runtime path corrected startup. The owner
+confirmed touchscreen typing and page loading. A subsequent boot reconstructed
+the fix automatically, retained HOME, and produced a mapped Firefox window.
+File manager and text editor integration is next. Calling, mobile data and the
+full upstream service stack remain outside these verified milestones.
 
 Earlier diagnostic milestones follow.
 The target is the Metro LM-K500MM, which reports `LM-K500` and `mdh30xlm`
