@@ -10,6 +10,28 @@ cover had disappeared. The owner then confirmed the home screen and opening
 and closing the app drawer by touch during a 60-second repeat.
 The compilation record below predates the hardware validation at the end.
 
+### Terminal and first playback probe, 2026-11-30
+
+A RAM-only Foot 1.25.0 candidate now maps a native portrait Terminal window
+through the real app drawer. Its first launch hit SIGXFSZ: Foot preallocates
+a 512 MiB shared-memory pool, exceeding the shell's inherited 32 MiB file
+limit. Setting `[tweak] max-shm-pool-size-mb=0` disables that oversized
+scrolling optimization and uses actual-sized buffers without relaxing the
+global limit. The corrected candidate mapped successfully; touchscreen
+typing, navigation, history persistence and boot installation are pending.
+An earlier guard rejected a stale helper-size literal before starting the
+supervisor; both metadata and digest gates now match the rebuilt helper.
+
+The first zero-sample PCM0/DL1 test caused a kernel alignment fault during
+`__arch_copy_from_user`, reached through `soc_rtdcom_copy_user` and
+`__snd_pcm_lib_xfer`. The phone rebooted automatically into the installed
+API5 image; the retained ramoops console captured the fault. No DMA-success
+or cleanup claim is made, and this probe must not be repeated before the
+kernel copy/mapping path is corrected. No mixer or amplifier firmware was
+changed. This kernel omits `CONFIG_SND_VERBOSE_PROCFS`, so missing per-stream
+ALSA proc status is expected; exclusive PCM open and exact-device descriptor
+checks replace that optional status interface. Working audio remains pending.
+
 ### Installed persistent home and session lifetime, 2026-11-30
 
 A new development boot image installs the unlimited healthy-session lifecycle
